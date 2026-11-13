@@ -217,6 +217,7 @@ struct App {
         std::string id; double t0 = 0, origStart = 0, origIn = 0, origDur = 0; int mx = 0, my = 0;
         int targetRow = -1; bool newTrack = false; double ghostStart = 0; bool moved = false;
         std::string mediaPath; double ox = 0, oy = 0, oscale = 1, odist = 1;
+        Clip orig;  // clip at mouse-down (trims are computed from it)
     } drag;
     std::string editClipId;  // text clip currently bound to the edit box
     // CapCut-style shell
@@ -288,13 +289,17 @@ static void commit() {
     saveNow();
     changed();
 }
+static void pruneSelection() {
+    if (!A.proj.findClip(A.selId)) A.selId.clear();
+    for (auto it = A.multi.begin(); it != A.multi.end();) it = A.proj.findClip(*it) ? std::next(it) : A.multi.erase(it);
+}
 static bool restore(const std::string& j) {
     Json js; std::string err;
     if (!Json::parse(j, js, &err)) return false;
     Project p; p.path = A.proj.path; p.dir = A.proj.dir;
     if (!p.fromJson(js, err)) return false;
     A.proj = std::move(p);
-    if (!A.proj.findClip(A.selId)) A.selId.clear();
+    pruneSelection();
     A.committed = j;
     saveNow();
     changed();
@@ -409,7 +414,7 @@ static void loadProject(const std::string& path, bool isNew) {
     A.proj = std::move(p);
     A.committed = A.proj.toJson().dump(0);
     A.undo.clear(); A.redo.clear();
-    A.selId.clear(); A.playhead = 0; A.scrollT = 0; A.scrollY = 0;
+    A.selId.clear(); A.multi.clear(); A.playhead = 0; A.scrollT = 0; A.scrollY = 0;
     A.savedMTime = fileMTime(A.proj.path);
     updateTitle();
     changed();
@@ -620,7 +625,7 @@ static void drawClipMedia(const Clip& cl, RECT cr, int rowH, bool off) {
             int x = cr.left + i * tw;
             if (x >= cr.right || x >= clip.right) break;
             double local = (i * tw + tw / 2.0) / A.pxPerSec;
-            double t = cl.type == ClipType::Image ? 0 : cl.in + std::min(local, cl.duration) * cl.speed;
+            double t = cl.type == ClipType::Image ? 0 : cl.sourceAt(std::min(local, cl.duration));
             t = std::round(t / q) * q;
             if (const Frame* f = MC.thumb(path, t, th)) if (f->valid()) A.g.image(*f, x, cr.top + S(2));
             if (cl.type == ClipType::Image && x + tw >= cr.right) break;
@@ -628,15 +633,16 @@ static void drawClipMedia(const Clip& cl, RECT cr, int rowH, bool off) {
         A.g.fill({cr.left, cr.top, cr.right, cr.top + S(24)}, 0x000000, 0.45f);
         if (off) A.g.fill(cr, C::panel, 0.55f);
     } else if (cl.type == ClipType::Audio || (cl.type == ClipType::Video && rowH <= S(40))) {
+        if (cl.freeze) return;  // freeze frames are silent
         const std::vector<float>* pk = MC.wave(path);
         if (!pk || pk->empty()) return;
         int mid = (cr.top + cr.bottom) / 2 + S(4), amp = (cr.bottom - cr.top) / 2 - S(6);
         uint32_t wc = mix(cl.type == ClipType::Audio ? C::cAudio : C::cVideo, 0xffffff, 0.35f);
         for (int x = std::max(cr.left, A.g.clip.left); x < std::min(cr.right, A.g.clip.right); x++) {
             double local = (x - cr.left) / A.pxPerSec;
-            double t = cl.in + local * cl.speed;
-            size_t k = (size_t)(t * 50);
-            if (k >= pk->size()) break;
+            double t = cl.sourceAt(local);
+            size_t k = (size_t)(std::max(0.0, t) * 50);
+            if (k >= pk->size()) { if (cl.reverse) continue; break; }
             double g = cl.mute ? 0 : std::min(1.0, cl.volume);
             int a = std::max(1, (int)((*pk)[k] * amp * std::sqrt(g) * 1.6));
             a = std::min(a, amp);
@@ -958,7 +964,15 @@ static void copySelected() {
     auto ids = selectedIds();
     if (ids.empty()) { toast(L"Выделите клипы для копирования", true); return; }
     A.clipboard.clear(); A.clipboardTracks.clear();
-    for (auto& id : ids) { int ti; if (Clip* c = A.proj.findClip(id, &ti)) { A.clipboard.push_back(*c); A.clipboardTracks.push_back(A.proj.tracks[ti].id); } }
+    for (auto& id : ids) {
+        int ti;
+        if (Clip* c = A.proj.findClip(id, &ti)) {
+            Clip k = *c;
+            if (!k.src.empty()) k.src = A.proj.mediaPath(k);
+            if (!k.lut.empty()) k.lut = resolvePath(A.proj.dir, k.lut);
+            A.clipboard.push_back(k); A.clipboardTracks.push_back(A.proj.tracks[ti].id);
+        }
+    }
     toast(L"Скопировано клипов: " + std::to_wstring(A.clipboard.size()));
 }
 static void pasteClipboard() {
@@ -2172,7 +2186,7 @@ static void drawRight() {
             y += S(40);
             double curSize = cl->size;
             slider(R, {x, y, x + w, y + S(40)}, L"Размер всех субтитров", curSize, 20, 300, 0, 0, [liveOrCommit](double v, bool f) {
-                for (auto& t : A.proj.tracks) for (auto& c : t.clips) if (c.note == "auto-subtitle") { double k = v / std::max(1.0, c.size); c.size = v; c.strokeWidth = std::round(c.strokeWidth * k); }
+                for (auto& t : A.proj.tracks) for (auto& c : t.clips) if (c.note == "auto-subtitle") { double k = v / std::max(1.0, c.size); c.size = v; c.strokeWidth *= k; }
                 liveOrCommit(f);
             });
             y += S(50);
@@ -2855,7 +2869,7 @@ static void drawTimeline() {
                     }
                     A.selId = cl.id;
                     A.drag.id = cl.id; A.drag.mx = e.x; A.drag.my = e.y;
-                    A.drag.origStart = cl.start; A.drag.origIn = cl.in; A.drag.origDur = cl.duration;
+                    A.drag.origStart = cl.start; A.drag.origIn = cl.in; A.drag.origDur = cl.duration; A.drag.orig = cl;
                     A.drag.targetRow = r.track; A.drag.ghostStart = cl.start;
                     int edge = S(7);
                     if (e.x <= x0 + edge && x1 - x0 > edge * 3) A.drag.mode = 2;
@@ -2891,25 +2905,45 @@ static void drawTimeline() {
                 }
                 invalidate(1 << RTimeline);
             } else if (A.drag.mode == 2) {
+                const Clip& o = A.drag.orig;
                 int ti; A.proj.findClip(c->id, &ti);
+                bool media = o.type == ClipType::Video || o.type == ClipType::Audio;
                 double lo = 0;
-                for (auto& o : A.proj.tracks[ti].clips) if (o.id != c->id && o.end() <= A.drag.origStart + 1e-6) lo = std::max(lo, o.end());
-                if (c->type == ClipType::Video || c->type == ClipType::Audio) lo = std::max(lo, A.drag.origStart - A.drag.origIn / c->speed);
-                double end = A.drag.origStart + A.drag.origDur;
-                double ns = std::clamp(frameSnap(snapT(A.drag.origStart + dt, c->id)), lo, end - 0.05);
+                for (auto& x : A.proj.tracks[ti].clips) if (x.id != c->id && x.end() <= o.start + 1e-6) lo = std::max(lo, x.end());
+                if (media && !o.freeze) {
+                    double sp0 = std::max(0.01, o.speedAt(0));
+                    if (!o.reverse) lo = std::max(lo, o.start - o.in / sp0);  // can't go before the source start
+                    else {  // reversed: extending left reveals source above the current top
+                        MediaInfo mi = probeMedia(A.proj.mediaPath(o));
+                        if (mi.ok && mi.duration > 0) lo = std::max(lo, o.start - std::max(0.0, mi.duration - o.sourceAt(0)) / sp0);
+                    }
+                }
+                double end = o.start + o.duration;
+                double ns = std::clamp(frameSnap(snapT(o.start + dt, c->id)), std::min(lo, end - 0.05), end - 0.05);
+                double d = ns - o.start;  // > 0 trims, < 0 extends
                 c->start = ns; c->duration = end - ns;
-                if (c->type == ClipType::Video || c->type == ClipType::Audio) c->in = std::max(0.0, A.drag.origIn + (ns - A.drag.origStart) * c->speed);
+                if (media && !o.freeze && !o.reverse) c->in = d >= 0 ? o.sourceAt(d) : std::max(0.0, o.in + d * std::max(0.01, o.speedAt(0)));
+                // keyframes are relative to the clip start: shift them so animations stay on the same content
+                const Anim* srcA[] = {&o.x, &o.y, &o.scale, &o.rotation, &o.opacity, &o.vol, &o.speedCurve};
+                Anim* dstA[] = {&c->x, &c->y, &c->scale, &c->rotation, &c->opacity, &c->vol, &c->speedCurve};
+                for (int k = 0; k < 7; k++) for (size_t i = 0; i < srcA[k]->keys.size() && i < dstA[k]->keys.size(); i++) dstA[k]->keys[i].t = srcA[k]->keys[i].t - d;
                 changed((1 << RTimeline) | (1 << RCenter) | (1 << RRight));
             } else if (A.drag.mode == 3) {
+                const Clip& o = A.drag.orig;
                 int ti; A.proj.findClip(c->id, &ti);
+                bool media = o.type == ClipType::Video || o.type == ClipType::Audio;
                 double hi = 1e9;
-                for (auto& o : A.proj.tracks[ti].clips) if (o.id != c->id && o.start >= A.drag.origStart + A.drag.origDur - 1e-6) hi = std::min(hi, o.start);
-                if (c->type == ClipType::Video || c->type == ClipType::Audio) {
-                    MediaInfo mi = probeMedia(A.proj.mediaPath(*c));
-                    if (mi.ok && mi.duration > 0) hi = std::min(hi, c->start + (mi.duration - c->in) / c->speed);
+                for (auto& x : A.proj.tracks[ti].clips) if (x.id != c->id && x.start >= o.start + o.duration - 1e-6) hi = std::min(hi, x.start);
+                double sp = std::max(0.01, o.speedAt(o.duration));
+                if (media && !o.freeze) {
+                    if (!o.reverse) {
+                        MediaInfo mi = probeMedia(A.proj.mediaPath(o));
+                        if (mi.ok && mi.duration > 0) hi = std::min(hi, o.start + o.duration + std::max(0.0, mi.duration - o.sourceAt(o.duration)) / sp);
+                    } else hi = std::min(hi, o.start + o.duration + o.in / sp);  // reversed: the end shows `in`, can go down to 0
                 }
-                double ne = std::clamp(frameSnap(snapT(A.drag.origStart + A.drag.origDur + dt, c->id)), c->start + 0.05, hi);
-                c->duration = ne - c->start;
+                double ne = std::clamp(frameSnap(snapT(o.start + o.duration + dt, c->id)), o.start + 0.05, std::max(o.start + 0.05, hi));
+                c->duration = ne - o.start;
+                if (media && !o.freeze && o.reverse) c->in = std::max(0.0, o.in - (c->duration - o.duration) * sp);  // first frame stays put
                 changed((1 << RTimeline) | (1 << RCenter) | (1 << RRight));
             }
         } else if (e.type == EvUp) {
@@ -2919,19 +2953,44 @@ static void drawTimeline() {
                 if (A.drag.newTrack && c) tid = A.proj.newTrackId(c->type == ClipType::Audio);
                 else tid = A.proj.tracks[A.drag.targetRow].id;
                 double dt = A.drag.ghostStart - A.drag.origStart;
-                if (c && !ops::move(A.proj, A.drag.id, A.drag.ghostStart, tid, err)) toast(L"Нельзя: клипы перекрываются", true);
-                else {
-                    int blocked = 0;  // move the rest of the selection / group by the same offset (same tracks)
-                    for (auto& id2 : A.multi) {
-                        if (id2 == A.drag.id) continue;
-                        int ti2; Clip* o = A.proj.findClip(id2, &ti2);
+                if (c) {
+                    // the dragged clip goes to the target track, the rest of the selection keeps its tracks;
+                    // all clips are lifted first so they don't collide with each other's old positions
+                    double minStart = A.drag.ghostStart;
+                    for (auto& id2 : A.multi) if (const Clip* o = A.proj.findClip(id2)) minStart = std::min(minStart, o->start + dt);
+                    if (minStart < 0) dt -= minStart;  // keep the whole selection at t >= 0
+                    Project work = A.proj;
+                    std::vector<std::pair<Clip, std::string>> moving;
+                    std::set<std::string> ids(A.multi.begin(), A.multi.end()); ids.insert(A.drag.id);
+                    for (auto& id2 : ids) {
+                        int ti2; Clip* o = work.findClip(id2, &ti2);
                         if (!o) continue;
-                        if (!ops::move(A.proj, id2, std::max(0.0, o->start + dt), A.proj.tracks[ti2].id, err)) blocked++;
+                        Clip m = *o; m.start = std::max(0.0, A.drag.origStart + dt + (o->start - A.drag.origStart));
+                        moving.push_back({m, id2 == A.drag.id ? tid : work.tracks[ti2].id});
                     }
-                    if (blocked) toast(L"Часть клипов не сдвинулась: мешают соседние клипы", true);
-                    commit();
+                    for (auto& id2 : ids) ops::remove(work, id2, false, err);
+                    bool ok = true;
+                    for (auto& [m, dst] : moving) {
+                        Track* t = work.findTrack(dst);
+                        if (!t) {  // new track above the visual tracks / below the audio tracks
+                            Track nt; nt.id = dst; nt.audio = m.type == ClipType::Audio;
+                            if (nt.audio) work.tracks.push_back(nt);
+                            else { size_t pos = 0; for (size_t k = 0; k < work.tracks.size(); k++) if (!work.tracks[k].audio) pos = k + 1; work.tracks.insert(work.tracks.begin() + pos, nt); }
+                            t = work.findTrack(dst);
+                        }
+                        if ((t->audio && m.type != ClipType::Audio && m.type != ClipType::Video) || (!t->audio && m.type == ClipType::Audio)) { ok = false; break; }
+                        for (auto& x : t->clips) if (x.start < m.end() - 1e-4 && x.end() > m.start + 1e-4) ok = false;
+                        if (!ok) break;
+                        t->clips.push_back(m);
+                    }
+                    if (!ok) toast(L"Нельзя: клипы перекрываются", true);
+                    else { work.sortClips(); A.proj = std::move(work); commit(); }
                 }
             } else if (A.drag.mode == 2 || A.drag.mode == 3) commit();
+            else if (A.drag.mode == 1 && !A.drag.moved) {  // plain click on a selected (ungrouped) clip: select just it
+                const Clip* c = A.proj.findClip(A.drag.id);
+                if (c && c->group.empty() && A.multi.size() > 1) { A.multi.clear(); }
+            }
             A.drag = {};
             invalidate(0xFF);
         }
@@ -3422,7 +3481,7 @@ static void onKey(WPARAM vk) {
         case VK_RIGHT: seek(A.playhead + (shift ? 1 : fr)); break;
         case VK_HOME: seek(0); break;
         case VK_END: seek(A.proj.duration()); break;
-        case VK_ESCAPE: A.selId.clear(); invalidate(0xFF); break;
+        case VK_ESCAPE: A.selId.clear(); A.multi.clear(); invalidate(0xFF); break;
         case VK_OEM_PLUS: case VK_ADD: if (ctrl) { RECT a = previewArea(); zoomPreview((A.pvZoom > 0 ? A.pvZoom : fitZoom()) * 1.25, {(a.left + a.right) / 2, (a.top + a.bottom) / 2}); } else { A.pxPerSec = std::min(1200.0, A.pxPerSec * 1.4); invalidate(1 << RTimeline); } break;
         case VK_OEM_MINUS: case VK_SUBTRACT: if (ctrl) { RECT a = previewArea(); zoomPreview((A.pvZoom > 0 ? A.pvZoom : fitZoom()) * 0.8, {(a.left + a.right) / 2, (a.top + a.bottom) / 2}); } else { A.pxPerSec = std::max(2.0, A.pxPerSec / 1.4); invalidate(1 << RTimeline); } break;
     }
@@ -3432,7 +3491,7 @@ static void checkExternalChange() {
     if (A.proj.path.empty()) return;
     int64_t mt = fileMTime(A.proj.path);
     if (!mt || mt == A.savedMTime) return;
-    if (A.drag.mode) return;  // don't fight with an active drag
+    if (A.drag.mode || A.active || A.trkRunning || A.subRunning) return;  // don't fight with a drag / slider / job
     Project p; std::string err;
     if (!p.load(A.proj.path, err)) { A.savedMTime = mt; toast(L"Внешнее изменение с ошибкой: " + W(err), true); return; }
     A.savedMTime = mt;
@@ -3442,7 +3501,7 @@ static void checkExternalChange() {
     A.redo.clear();
     A.proj = std::move(p);
     A.committed = j;
-    if (!A.proj.findClip(A.selId)) A.selId.clear();
+    pruneSelection();
     A.editClipId.clear();
     changed();
     toast(L"Проект обновлён извне");

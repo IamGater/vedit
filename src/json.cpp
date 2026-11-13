@@ -119,6 +119,7 @@ struct Parser {
         if (c == '-' || c == '+' || c == '.' || (c >= '0' && c <= '9')) {
             char* e; double d = strtod(p, &e);
             if (e == p) return fail("bad number");
+            if (!std::isfinite(d)) return fail("number must be finite");  // strtod also accepts inf/nan
             p = e; o = Json(d); return true;
         }
         return fail("unexpected character");

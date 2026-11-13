@@ -109,7 +109,7 @@ static bool exportOnce(const Project& p, const ExportOptions& o, const std::stri
     if (ffmpeg.empty()) { err = "ffmpeg.exe not found (put it next to vedit.exe or in PATH)"; return false; }
     int W = o.width > 0 ? o.width : p.settings.width;
     int H = o.height > 0 ? o.height : (o.width > 0 ? (int)std::lround((double)o.width * p.settings.height / p.settings.width) : p.settings.height);
-    W &= ~1; H &= ~1;
+    W = std::clamp(W, 16, 8192) & ~1; H = std::clamp(H, 16, 8192) & ~1;
     double fps = p.settings.fps;
     double t0 = std::max(0.0, o.from), t1 = o.to > 0 ? o.to : p.duration();
     if (t1 <= t0) { err = "nothing to export (empty timeline or bad range)"; return false; }
@@ -410,6 +410,8 @@ bool rippleCut(Project& p, double from, double to, std::string& err) {
             if (s >= to - 1e-6) { Clip x = c; x.start -= d; out.push_back(x); continue; }
             if (s < from) {  // keep head
                 Clip a = c; a.duration = from - s; a.fadeOut = 0; a.animOut = {};
+                // reversed: the head plays the END of the source range, so its in-point moves up (same as split)
+                if ((c.type == ClipType::Video || c.type == ClipType::Audio) && !c.freeze && c.reverse) a.in = c.sourceAt(from - s) + 1e-4;
                 out.push_back(a);
             }
             if (e > to) {  // keep tail
@@ -674,6 +676,7 @@ bool freezeFrame(Project& p, const std::string& id, double t, double dur, std::s
     Track& tr = p.tracks[ti];
     double at = std::clamp(t, p.findClip(id)->start, p.findClip(id)->end());
     if (t >= p.findClip(id)->end() - 0.02) at = p.findClip(id)->end();
+    else if (t <= p.findClip(id)->start + 0.02) at = p.findClip(id)->start;  // before the clip: it shifts right too
     for (auto& x : tr.clips) if (x.start >= at - 1e-6) x.start += dur;
     Clip f = *p.findClip(id);
     f.id = p.newClipId();

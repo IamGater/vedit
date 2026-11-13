@@ -254,6 +254,19 @@ bool clipFromJson(const Json& j, Clip& c, std::string& err) {
     c.shadow = j.getBool("shadow", c.shadow);
     if (!colorField(j, "color", c.color, err) || !colorField(j, "bg", c.bg, err) ||
         !colorField(j, "stroke", c.stroke, err) || !colorField(j, "fill", c.fill, err)) return false;
+    // keep values in ranges the renderer can handle (hand/AI-written JSON can contain anything)
+    c.speed = std::clamp(c.speed, 0.01, 100.0);
+    c.in = std::max(0.0, c.in);
+    c.fadeIn = std::max(0.0, c.fadeIn); c.fadeOut = std::max(0.0, c.fadeOut);
+    c.size = std::clamp(c.size, 1.0, 2000.0);
+    c.strokeWidth = std::clamp(c.strokeWidth, 0.0, 200.0);
+    c.maxWidth = std::clamp(c.maxWidth, 0.05, 10.0);
+    c.shapeW = std::clamp(c.shapeW, 1.0, 16384.0); c.shapeH = std::clamp(c.shapeH, 1.0, 16384.0);
+    c.camZoom = std::clamp(c.camZoom, 0.1, 20.0);
+    c.lutMix = std::clamp(c.lutMix, 0.0, 1.0);
+    c.fxIntensity = std::clamp(c.fxIntensity, 0.0, 2.0); c.fxSpeed = std::clamp(c.fxSpeed, 0.05, 20.0);
+    c.maskFeather = std::clamp(c.maskFeather, 0.0, 1.0);
+    for (auto& k : c.speedCurve.keys) k.v = std::clamp(k.v, 0.01, 100.0);
     return true;
 }
 
@@ -601,7 +614,7 @@ Timeline Timeline::build(const Project& p) {
             const Clip& bc = *B.clip; const Clip& ac = *A.clip;
             if (bc.transition.type.empty()) continue;
             if (bc.start - ac.end() > 0.05) continue;  // not adjacent
-            double D = std::clamp(bc.transition.dur, 0.05, std::min(bc.duration, 10.0));
+            double D = std::clamp(bc.transition.dur, std::min(0.05, bc.duration), std::min(bc.duration, 10.0));  // lo <= hi even for very short clips
             const std::string& t = bc.transition.type;
             double aEnd = ac.duration;  // A local time of the cut
             if (t == "fade_black" || t == "dip" || t == "fade_white") {
@@ -893,7 +906,7 @@ std::vector<std::string> validateProject(const Project& p) {
                     else if (!mi.ok) w.push_back(tag + "cannot decode media: " + mi.error);
                     else if (needsCompat(mp)) w.push_back(tag + "codec not decodable by Windows: run `vedit prepare <project>` (makes a compatible copy)");
                     else {
-                        double need = c.in + c.duration * c.speed;
+                        double need = std::max(c.sourceAt(0), c.sourceAt(c.duration));  // speed curves, reverse, freeze
                         if (need > mi.duration + 0.1)
                             w.push_back(tag + "needs source up to " + fmtNum(need) + "s but media is " + fmtNum(mi.duration) + "s long (last frame will hold)");
                         if (c.type == ClipType::Video && !mi.hasVideo) w.push_back(tag + "media has no video stream");

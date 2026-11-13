@@ -157,6 +157,7 @@ static size_t codepointPrefix(const std::wstring& s, double frac) {
 const Frame* Renderer::textBitmap(const Project& p, const Clip& c, double k, double reveal, int* nw, int* nh) {
     std::wstring text = widen(c.text);
     size_t shown = codepointPrefix(text, reveal);
+    k = std::min(k, 4000.0 / std::max(1.0, c.size));  // rasterise at most ~4000 px glyphs; the blit scales it up
     char kb[512];
     snprintf(kb, sizeof kb, "%.4f|%zu|%s|%s|%.2f|%d%d%d|%08x%08x%08x|%.2f|%.3f|%d",
              k, shown, c.font.c_str(), c.align.c_str(), c.size, c.bold, c.italic, c.shadow,
@@ -168,7 +169,7 @@ const Frame* Renderer::textBitmap(const Project& p, const Clip& c, double k, dou
     te.key = key;
 
     int px = std::max(4, (int)std::lround(c.size * k));
-    int strokePx = (int)std::lround(c.strokeWidth * k);
+    int strokePx = std::min(48, (int)std::lround(c.strokeWidth * k));  // dilate cost grows with r^2
     bool hasBg = c.bg.a > 0;
     int padBg = hasBg ? (int)std::lround(px * 0.3) : 0;
     int shadowOff = c.shadow ? std::max(1, px / 14) : 0;
@@ -186,12 +187,23 @@ const Frame* Renderer::textBitmap(const Project& p, const Clip& c, double k, dou
     DrawTextW(dc, measureText.c_str(), (int)measureText.size(), &rc, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | align);
     int tw = rc.right - rc.left, th = rc.bottom - rc.top;
     int W = tw + pad * 2, H = th + pad * 2;
+    if (W <= 0 || H <= 0 || (int64_t)W * H > 64ll << 20) {  // absurd layout (huge text): skip instead of exhausting memory
+        SelectObject(dc, oldFont); DeleteObject(font); DeleteDC(dc);
+        te.key.clear(); te.f = {};
+        return nullptr;
+    }
     BITMAPINFO bi{};
     bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
     bi.bmiHeader.biWidth = W; bi.bmiHeader.biHeight = -H;
     bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
     void* bits = nullptr;
     HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        SelectObject(dc, oldFont); DeleteObject(font); DeleteDC(dc);
+        te.key.clear(); te.f = {};
+        return nullptr;
+    }
     HGDIOBJ oldBmp = SelectObject(dc, bmp);
     memset(bits, 0, (size_t)W * H * 4);
     SetBkMode(dc, TRANSPARENT);
@@ -460,13 +472,14 @@ static std::vector<std::pair<float, float>> shapePoly(const std::string& s) {
 }
 
 const Frame* Renderer::shapeBitmap(const Clip& c, double k, int* nw, int* nh) {
+    k = std::min(k, 2048.0 / std::max({1.0, c.shapeW, c.shapeH}));  // cap the bitmap; the blit scales it to size
     char kb[256];
     snprintf(kb, sizeof kb, "%s|%.3f|%.1f|%.1f|%08x|%08x|%.2f", c.shape.c_str(), k, c.shapeW, c.shapeH, *(const uint32_t*)&c.fill, *(const uint32_t*)&c.stroke, c.strokeWidth);
     TextEntry& te = texts["shape:" + c.id];
     te.lastUse = nowSec();
     if (te.key == kb && te.f.valid()) { *nw = (int)std::lround(te.f.w / k); *nh = (int)std::lround(te.f.h / k); return &te.f; }
     te.key = kb;
-    int sw = (int)std::lround(c.strokeWidth * k);
+    int sw = std::min(48, (int)std::lround(c.strokeWidth * k));
     int bw = std::max(2, (int)std::lround(c.shapeW * k)), bh = std::max(2, (int)std::lround(c.shapeH * k));
     int pad = sw + 2, W = bw + 2 * pad, H = bh + 2 * pad;
     std::vector<uint8_t> cov((size_t)W * H, 0);
@@ -934,6 +947,7 @@ void Renderer::render(const Project& p, const Timeline& tl, double t, Frame& out
             if (c.text.empty() || s.reveal <= 0) continue;
             int iw, ih;
             f = textBitmap(p, c, kx, s.reveal, &iw, &ih);
+            if (!f) continue;
             nw = iw; nh = ih; fit = "none";
         } else if (c.type == ClipType::Shape) {
             int iw, ih;
@@ -1005,8 +1019,9 @@ void Renderer::render(const Project& p, const Timeline& tl, double t, Frame& out
         B.P = &pipe;
         double hx = B.dw / 2, hy = B.dh / 2;
         double ex = std::fabs(hx * B.cosr) + std::fabs(hy * B.sinr), ey = std::fabs(hx * B.sinr) + std::fabs(hy * B.cosr);
-        int x0 = std::max(0, (int)std::floor(B.cx - ex - 1)), x1 = std::min(outW, (int)std::ceil(B.cx + ex + 1));
-        int y0 = std::max(0, (int)std::floor(B.cy - ey - 1)), y1 = std::min(outH, (int)std::ceil(B.cy + ey + 1));
+        // clamp in double before converting: huge scales/offsets must not overflow int
+        int x0 = (int)std::clamp(std::floor(B.cx - ex - 1), 0.0, (double)outW), x1 = (int)std::clamp(std::ceil(B.cx + ex + 1), 0.0, (double)outW);
+        int y0 = (int)std::clamp(std::floor(B.cy - ey - 1), 0.0, (double)outH), y1 = (int)std::clamp(std::ceil(B.cy + ey + 1), 0.0, (double)outH);
         if (x0 >= x1 || y0 >= y1) continue;
         int rows = y1 - y0;
         int chunk = std::max(8, rows / (pool.size() * 4));

@@ -216,7 +216,9 @@ std::string fmtTime(double sec, bool ms) {
     return buf;
 }
 std::string fmtNum(double v) {
-    char buf[32];
+    char buf[64];
+    if (!std::isfinite(v)) return "0";
+    if (std::fabs(v) >= 1e15) { snprintf(buf, sizeof buf, "%.17g", v); return buf; }  // %.4f would not fit
     snprintf(buf, sizeof buf, "%.4f", v);
     std::string s = buf;
     while (s.size() > 1 && s.back() == '0') s.pop_back();

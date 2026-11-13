@@ -124,7 +124,7 @@ void AudioMixer::stretchRead(AudioDecoder& d, Stretch& st, const Layer& L, doubl
 void AudioMixer::trimIdle(double idle) {
     double now = nowSec();
     for (auto it = decs.begin(); it != decs.end();) {
-        if (now - it->second->lastUse > idle) it = decs.erase(it); else ++it;
+        if (now - it->second->lastUse > idle) { stretch.erase(it->first); it = decs.erase(it); } else ++it;
     }
 }
 
