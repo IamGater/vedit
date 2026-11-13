@@ -308,8 +308,22 @@ static void saveNow() {
     if (A.proj.path.empty()) return;
     if (A.proj.save()) A.savedMTime = fileMTime(A.proj.path);
 }
+// Empty tracks pile up after moving clips around and push the main track out of view: drop them
+// (the first video track and the first audio track always stay).
+static void pruneEmptyTracks(Project& p) {
+    int firstV = -1, firstA = -1;
+    for (int i = 0; i < (int)p.tracks.size(); i++) {
+        if (!p.tracks[i].audio && firstV < 0) firstV = i;
+        if (p.tracks[i].audio && firstA < 0) firstA = i;
+    }
+    std::vector<Track> keep;
+    for (int i = 0; i < (int)p.tracks.size(); i++)
+        if (!p.tracks[i].clips.empty() || i == firstV || i == firstA) keep.push_back(std::move(p.tracks[i]));
+    p.tracks = std::move(keep);
+}
 // discrete edit finished: push undo, autosave
 static void commit() {
+    pruneEmptyTracks(A.proj);
     std::string j = A.proj.toJson().dump(0);
     if (j == A.committed) { changed(); return; }
     A.undo.push_back(A.committed);
@@ -442,8 +456,10 @@ static void loadProject(const std::string& path, bool isNew) {
         p.save();
     } else if (!p.load(path, err)) { toast(L"Ошибка открытия: " + W(err), true); return; }
     A.proj = std::move(p);
+    pruneEmptyTracks(A.proj);
     A.committed = A.proj.toJson().dump(0);
     A.undo.clear(); A.redo.clear();
+    A.leftScroll = 0; A.propScroll = 0;
     A.selId.clear(); A.multi.clear(); A.playhead = 0; A.scrollT = 0; A.scrollY = 0;
     A.savedMTime = fileMTime(A.proj.path);
     updateTitle();
@@ -2780,8 +2796,10 @@ static std::vector<Row> tlRows() {
     int y = b.top + S(6) - A.scrollY;
     auto rowH = [](const Track& t) {
         if (t.audio) return S(38);
+        // only tracks with frames (video/photo) need room for thumbnails + the sound strip
+        bool media = std::any_of(t.clips.begin(), t.clips.end(), [](const Clip& c) { return c.type == ClipType::Video || c.type == ClipType::Image; });
         bool onlyText = !t.clips.empty() && std::all_of(t.clips.begin(), t.clips.end(), [](const Clip& c) { return c.type == ClipType::Text || c.type == ClipType::Color; });
-        return onlyText ? S(30) : S(66);
+        return media || t.clips.empty() ? S(66) : onlyText ? S(30) : S(40);
     };
     for (int i = (int)A.proj.tracks.size() - 1; i >= 0; i--) if (!A.proj.tracks[i].audio) { int h = rowH(A.proj.tracks[i]); rows.push_back({i, y, h}); y += h + S(6); }
     for (int i = 0; i < (int)A.proj.tracks.size(); i++) if (A.proj.tracks[i].audio) { int h = rowH(A.proj.tracks[i]); rows.push_back({i, y, h}); y += h + S(6); }
