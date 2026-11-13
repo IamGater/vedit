@@ -26,6 +26,7 @@
 #include <cmath>
 #include <set>
 #include <deque>
+#include <unordered_map>
 
 using namespace ve;
 
@@ -267,6 +268,11 @@ struct App {
     std::string rightTab;            // active properties tab
     int popup = 0; RECT popupAnchor{};  // 1 = aspect-ratio menu, 2 = preview zoom, 3 = safe zones
     std::wstring tipText; bool tipShow = false; POINT tipPos{}; RECT tipRect{};
+    // UI animation: tweens keyed by widget id, advanced by time at draw; timer 9 repaints regions still moving
+    struct Tween { float cur = 0, tgt = 0; double t = 0; };
+    std::unordered_map<size_t, Tween> tw; unsigned animMask = 0; bool animTimer = false; double twPrune = 0;
+    std::map<std::string, bool> secOpen;  // collapsible sections (per session)
+    std::string rpKey; int lpKey = -1; bool modalPrev = false;
     bool snapping = true;
     std::string dragKind; std::wstring dragLabel;  // library drag payload (media/text/transition/filter/anim_in/anim_out)
     std::string libSel;              // highlighted library item
@@ -303,13 +309,37 @@ struct App {
 static int S(float v) { return (int)std::lround(v * A.s); }
 static size_t hid(const std::string& k) { return std::hash<std::string>()(k); }
 static void invalidate(unsigned mask) { A.dirty |= mask; InvalidateRect(A.hwnd, nullptr, FALSE); }
+// Smoothly follow `target` (exponential, time constant tau seconds). The first time an id is seen it starts
+// at the target (no animation on first paint). Keeps the region repainting (~60 fps) until it settles.
+static float tween(size_t id, float target, int region, float tau = 0.07f, float eps = 0.004f) {
+    double now = nowSec();
+    auto it = A.tw.find(id);
+    if (it == A.tw.end()) { A.tw[id] = {target, target, now}; return target; }
+    auto& w = it->second;
+    float dt = (float)std::min(1.0, now - w.t);
+    w.cur = w.tgt + (w.cur - w.tgt) * std::exp(-dt / tau);
+    w.t = now;
+    w.tgt = target;
+    if (std::fabs(w.cur - w.tgt) > eps) {
+        A.animMask |= 1u << region;
+        if (!A.animTimer) { A.animTimer = true; SetTimer(A.hwnd, 9, 15, nullptr); }
+    } else w.cur = w.tgt;
+    return w.cur;
+}
+static void tweenStart(size_t id, float from, float to) { A.tw[id] = {from, to, nowSec()}; }
+static uint32_t mixc(uint32_t a, uint32_t b, float t);
 // regions a rectangle covers (to repaint only what was under a tooltip)
 static unsigned regionsUnder(const RECT& r) {
     unsigned m = 1u << 5;  // ROverlay
     for (int i = 0; i < 5; i++) { RECT q; if (IntersectRect(&q, &r, &A.rc[i])) m |= 1u << i; }
     return m;
 }
-static void toast(const std::wstring& t, bool err = false) { A.toast = {t, nowSec() + (err ? 4.0 : 2.5), err}; invalidate(1 << RCenter); SetTimer(A.hwnd, 3, 300, nullptr); }
+static void tweenStart(size_t id, float from, float to);
+static size_t hid(const std::string& s);
+static void toast(const std::wstring& t, bool err = false) {
+    if (A.toast.text.empty() || nowSec() >= A.toast.until) tweenStart(hid("toastin"), 0.f, 1.f);
+    A.toast = {t, nowSec() + (err ? 4.0 : 2.5), err}; invalidate(1 << RCenter); SetTimer(A.hwnd, 3, 300, nullptr);
+}
 static std::wstring W(const std::string& s) { return widen(s); }
 
 // ---------- project state ----------
@@ -822,9 +852,11 @@ static void button(Region rg, RECT r, const std::wstring& label, const wchar_t* 
                    const std::string& key = {}, const std::wstring& tip = {}, bool enabled = true) {
     size_t id = hid(std::to_string(rg) + "b" + (key.empty() ? narrow(label) + (icon ? narrow(icon) : "") : key));
     bool hv = hovered(id) && enabled;
-    uint32_t bgc = style == 1 ? (hv ? C::accentHi : C::accent) : style == 3 ? mix(C::panel3, C::accent, 0.22f)
-                 : (style == 2 || style == 4) ? (hv ? C::panel3 : 0) : (hv ? C::panel4 : C::panel3);
-    if ((style != 2 && style != 4) || hv) A.g.round(r, (float)S(7), bgc);
+    float a = tween(id, hv ? 1.f : 0.f, rg);
+    if (style == 1) A.g.round(r, (float)S(7), mixc(C::accent, C::accentHi, a));
+    else if (style == 3) A.g.round(r, (float)S(7), mixc(mix(C::panel3, C::accent, 0.22f), mix(C::panel4, C::accent, 0.34f), a));
+    else if (style == 2 || style == 4) { if (a > 0.01f) A.g.round(r, (float)S(7), C::panel3, a); }
+    else A.g.round(r, (float)S(7), mixc(C::panel3, C::panel4, a));
     if (style == 3) A.g.round(r, (float)S(7), C::accent, 0.9f, (float)S(1.2f));
     uint32_t fg = !enabled ? C::text3 : style == 1 ? C::accentText : (style == 3 || style == 4) ? C::accentHi : C::text;
     int iw = icon ? S(16) : 0;
@@ -931,9 +963,11 @@ static void toggle(Region rg, RECT r, const std::wstring& label, bool on, std::f
     size_t id = hid(std::to_string(rg) + "t" + narrow(label));
     A.g.text({r.left, r.top, r.right - S(44), r.bottom}, label, A.fUI, C::text);
     RECT sw{r.right - S(36), (r.top + r.bottom) / 2 - S(10), r.right, (r.top + r.bottom) / 2 + S(10)};
-    A.g.round(sw, (float)S(10), on ? C::accent : (hovered(id) ? C::panel4 : C::panel3));
-    int kx = on ? sw.right - S(18) : sw.left + S(2);
-    A.g.round({kx, sw.top + S(2), kx + S(16), sw.bottom - S(2)}, (float)S(8), on ? 0xffffff : C::text2);
+    float hvA = tween(id, hovered(id) ? 1.f : 0.f, rg);
+    float k = tween(id ^ 0x9e3779b97f4a7c15ull, on ? 1.f : 0.f, rg, 0.05f);
+    A.g.round(sw, (float)S(10), mixc(mixc(C::panel3, C::panel4, hvA), C::accent, k));
+    int kx = sw.left + S(2) + (int)std::lround(k * (sw.right - sw.left - S(20)));
+    A.g.round({kx, sw.top + S(2), kx + S(16), sw.bottom - S(2)}, (float)S(8), mixc(C::text2, 0xffffff, k));
     addHit(rg, r, id, [set, on](const MouseEv& e) { if (e.type == EvUp) set(!on); });
 }
 
@@ -941,6 +975,27 @@ static void sectionTitle(int x, int& y, int w, const std::wstring& t) {
     y += S(6);
     A.g.text({x, y, x + w, y + S(20)}, t, A.fUIb, C::text);
     y += S(28);
+}
+// Collapsible section header. Starts open when defOpen or when the section already changes something (`used`).
+// Returns whether its content should be drawn.
+static bool section(Region rg, int x, int& y, int w, const std::wstring& t, const std::string& key, bool defOpen, bool used = false) {
+    auto it = A.secOpen.find(key);
+    bool open = it != A.secOpen.end() ? it->second : (defOpen || used);
+    y += S(4);
+    RECT r{x - S(6), y, x + w + S(6), y + S(30)};
+    size_t id = hid("sec" + key);
+    float a = tween(id, hovered(id) ? 1.f : 0.f, rg);
+    if (a > 0.01f) A.g.round(r, (float)S(7), C::panel3, a);
+    A.g.text({x, y, x + w - S(24), y + S(30)}, t, A.fUIb, C::text, DT_VCENTER | DT_SINGLELINE);
+    if (used && !open) {  // a dot: this section has settings even though it's folded
+        int tw = A.g.textW(t, A.fUIb);
+        A.g.round({x + tw + S(8), y + S(12), x + tw + S(14), y + S(18)}, (float)S(3), C::accent);
+    }
+    A.g.text({x + w - S(22), y, x + w, y + S(30)}, open ? L"\uE70D" : L"\uE76C", A.fIconS, mixc(C::text3, C::text, a), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    std::string k = key;
+    addHit(rg, r, id, [k, open](const MouseEv& e) { if (e.type == EvUp) { A.secOpen[k] = !open; invalidate(1 << RRight | 1 << RLeft); } });
+    y += S(open ? 36 : 34);
+    return open;
 }
 static int textHeight(const std::wstring& t, HFONT f, int w) {
     RECT m{0, 0, w, 0};
@@ -971,6 +1026,7 @@ static void hint(int x, int& y, int w, const std::wstring& t, int = 0) {
 }
 
 // ======================= helpers on clips =======================
+static uint32_t mixc(uint32_t a, uint32_t b, float t) { return t <= 0 ? a : t >= 1 ? b : mix(a, b, t); }
 static Clip* sel() { return A.selId.empty() ? nullptr : A.proj.findClip(A.selId); }
 static double localT(const Clip& c) { return std::clamp(A.playhead - c.start, 0.0, c.duration); }
 static int keyIndex(const Anim& a, double t) {
@@ -1664,8 +1720,10 @@ static void effectCard(RECT r, const std::string& kind, const std::string& value
     A.g.round(pv, (float)S(8), C::panel3);
     preview(pv);
     A.g.pop();
-    if (active || hv) A.g.round(pv, (float)S(8), active ? C::accent : C::text3, 1, (float)S(active ? 2.f : 1.2f));
-    A.g.text({r.left, r.bottom - S(20), r.right, r.bottom}, label, A.fSmall, active ? C::accentHi : (hv ? C::text : C::text2), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    float a = tween(id, hv ? 1.f : 0.f, RLeft);
+    if (active) A.g.round(pv, (float)S(8), C::accent, 1, (float)S(2.f));
+    else if (a > 0.01f) A.g.round(pv, (float)S(8), C::text3, a, (float)S(1.2f));
+    A.g.text({r.left, r.bottom - S(20), r.right, r.bottom}, label, A.fSmall, active ? C::accentHi : mixc(C::text2, C::text, a), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     std::string k = kind, v = value;
     libItem(r, kind, value, label, [k, v](const MouseEv&) { applyEffect(k, v, A.selId); }, nullptr, tip);
 }
@@ -1708,8 +1766,11 @@ static void drawLeft() {
         RECT tr{c.left + S(4) + cc * tw, ty + rr * rowH, c.left + S(4) + (cc + 1) * tw, ty + (rr + 1) * rowH};
         size_t id = hid("ltab" + std::to_string(i));
         bool act = A.leftTab == i;
-        if (hovered(id) && !act) A.g.round(tr, (float)S(8), C::panel2);
-        uint32_t fg = act ? C::accentHi : C::text2;
+        float a = tween(id, hovered(id) && !act ? 1.f : 0.f, RLeft);
+        float on = tween(id ^ 0x5bd1e995ull, act ? 1.f : 0.f, RLeft, 0.06f);
+        if (on > 0.01f) A.g.round(tr, (float)S(8), mix(C::panel2, C::accent, 0.10f), on);
+        if (a > 0.01f) A.g.round(tr, (float)S(8), C::panel2, a);
+        uint32_t fg = mixc(mixc(C::text2, C::text, a), C::accentHi, on);
         A.g.text({tr.left, tr.top + S(2), tr.right, tr.top + S(26)}, LTABS[i].icon, A.fIconL, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         HFONT lf = A.g.textW(LTABS[i].label, A.fTiny) > tr.right - tr.left - S(2) ? A.fMicro : A.fTiny;
         A.g.text({tr.left - S(4), tr.top + S(26), tr.right + S(4), tr.bottom - S(2)}, LTABS[i].label, lf, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP);
@@ -1965,6 +2026,12 @@ static void drawLeft() {
     {   // content got shorter (other tab, fewer items): pull the scroll back instead of showing emptiness
         int mx = scrollMax(A.leftContentH, A.leftViewH);
         if (A.leftScroll > mx || A.leftTarget > mx) { A.leftScroll = std::min(A.leftScroll, mx); A.leftTarget = std::min(A.leftTarget, (double)mx); invalidate(1 << RLeft); }
+    }
+    {
+        size_t fid = hid("lpfade");
+        if (A.leftTab != A.lpKey) { if (A.lpKey >= 0) tweenStart(fid, 0.f, 1.f); A.lpKey = A.leftTab; }
+        float f = tween(fid, 1.f, RLeft, 0.06f);
+        if (f < 0.995f) A.g.fill(body, C::panel, 1 - f);
     }
     panelScrollbar(RLeft, body, c.right, A.leftContentH, A.leftScroll, A.leftTarget, "left");
 }
@@ -2545,10 +2612,12 @@ static void drawCenter() {
     if (!A.toast.text.empty() && nowSec() < A.toast.until) {
         int tw = std::min(A.g.textW(A.toast.text, A.fUI) + S(36), (int)(c.right - c.left - S(40)));
         int tb = std::min(pr.bottom, area.bottom);
-        RECT tr{cx - tw / 2, tb - S(54), cx + tw / 2, tb - S(16)};
-        A.g.round(tr, (float)S(10), A.toast.error ? 0x3a1517 : 0x14262a, 0.96f);
-        A.g.round(tr, (float)S(10), A.toast.error ? C::danger : C::accent, 0.8f, (float)S(1));
-        A.g.text(tr, A.toast.text, A.fUI, C::text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        float f = tween(hid("toastin"), 1.f, RCenter, 0.06f);
+        int dy = (int)std::lround((1 - f) * S(14));
+        RECT tr{cx - tw / 2, tb - S(54) + dy, cx + tw / 2, tb - S(16) + dy};
+        A.g.round(tr, (float)S(10), A.toast.error ? 0x3a1517 : 0x14262a, 0.96f * f);
+        A.g.round(tr, (float)S(10), A.toast.error ? C::danger : C::accent, 0.8f * f, (float)S(1));
+        A.g.text(tr, A.toast.text, A.fUI, mixc(C::panel, C::text, f), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 }
 
@@ -2603,30 +2672,57 @@ static void drawRight() {
         bool found = false;
         for (auto& t : tabs) if (t.first == A.rightTab) found = true;
         if (!found) A.rightTab = tabs[0].first;
-        int tx = x;
-        int pad = S(16); HFONT tf = A.fUI, tfb = A.fUIb;
-        {   // pick the largest font/padding where all tabs fit
-            struct Opt { HFONT f, fb; int pad; } opts[] = {{A.fUI, A.fUIb, S(16)}, {A.fSmall, A.fSmall, S(10)}, {A.fTiny, A.fTiny, S(8)}};  // else wrap into rows
-            for (auto& o : opts) {
-                int sum = 0;
-                for (auto& t : tabs) sum += A.g.textW(t.second, o.fb) + o.pad + S(2);
-                tf = o.f; tfb = o.fb; pad = o.pad;
-                if (sum <= w) break;
+        {   // segmented rows: as few rows as needed in the normal font; cells sized by their label, stretched to the row
+            int n = (int)tabs.size(), gap = S(2), pad = S(16), rows = 1, cols = n;
+            std::vector<int> tw(n);
+            for (int i = 0; i < n; i++) tw[i] = A.g.textW(tabs[i].second, A.fUI) + pad;
+            for (; rows < n; rows++) {
+                cols = (n + rows - 1) / rows;
+                bool fit = true;
+                for (int r0 = 0; r0 < n; r0 += cols) {
+                    int sum = 0;
+                    for (int i = r0; i < std::min(n, r0 + cols); i++) sum += tw[i] + gap;
+                    if (sum - gap > w) fit = false;
+                }
+                if (fit) break;
             }
+            cols = (n + rows - 1) / rows;
+            int ch = S(32);
+            RECT box{x - S(3), y - S(3), x + w + S(3), y + rows * ch + (rows - 1) * gap + S(3)};
+            A.g.round(box, (float)S(9), C::panel2);
+            int activeIdx = 0;
+            for (int i = 0; i < n; i++) if (tabs[i].first == A.rightTab) activeIdx = i;
+            std::vector<RECT> cells(n);
+            for (int r0 = 0, row = 0; r0 < n; r0 += cols, row++) {
+                int r1 = std::min(n, r0 + cols), sum = 0;
+                for (int i = r0; i < r1; i++) sum += tw[i];
+                double extra = (double)(w - sum - (r1 - r0 - 1) * gap) / (r1 - r0);
+                double cx = x;
+                for (int i = r0; i < r1; i++) {
+                    double cw = tw[i] + extra;
+                    cells[i] = {(int)std::lround(cx), y + row * (ch + gap), i == r1 - 1 ? x + w : (int)std::lround(cx + cw), y + row * (ch + gap) + ch};
+                    cx += cw + gap;
+                }
+            }
+            auto cellRect = [&](int i) { return cells[i]; };
+            // the highlight slides to the active tab
+            RECT ar = cellRect(activeIdx);
+            float hx = tween(hid("rtabhl_x"), (float)ar.left, RRight, 0.06f, 0.5f), hy = tween(hid("rtabhl_y"), (float)ar.top, RRight, 0.06f, 0.5f);
+            float hw = tween(hid("rtabhl_w"), (float)(ar.right - ar.left), RRight, 0.06f, 0.5f);
+            A.g.round({(int)hx, (int)hy, (int)(hx + hw), (int)hy + ch}, (float)S(7), C::panel4);
+            for (int i = 0; i < n; i++) {
+                auto& [key, lab] = tabs[i];
+                RECT tr = cellRect(i);
+                size_t id = hid("rtab" + key);
+                bool act = i == activeIdx;
+                float a = tween(id, hovered(id) && !act ? 1.f : 0.f, RRight);
+                if (a > 0.01f) A.g.round(tr, (float)S(7), C::panel3, a * 0.8f);
+                A.g.text(tr, lab, A.fUI, act ? C::text : mixc(C::text2, C::text, a), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                std::string k = key;
+                addHit(R, tr, id, [k](const MouseEv& e) { if (e.type == EvDown) { A.rightTab = k; A.propScroll = 0; A.propTarget = 0; invalidate(1 << RRight); } });
+            }
+            y += rows * ch + (rows - 1) * gap + S(10);
         }
-        for (auto& [key, lab] : tabs) {
-            int tw = A.g.textW(lab, tfb) + pad;
-            if (tx + tw > x + w && tx > x) { tx = x; y += S(30); }
-            RECT tr{tx, y, tx + tw, y + S(30)};
-            size_t id = hid("rtab" + key);
-            bool act = A.rightTab == key;
-            A.g.text(tr, lab, act ? tfb : tf, act ? C::text : (hovered(id) ? C::text : C::text2), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            if (act) A.g.round({tr.left + pad / 2, tr.bottom - S(3), tr.right - pad / 2, tr.bottom}, (float)S(1.5f), C::accent);
-            std::string k = key;
-            addHit(R, tr, id, [k](const MouseEv& e) { if (e.type == EvDown) { A.rightTab = k; A.propScroll = 0; A.propTarget = 0; invalidate(1 << RRight); } });
-            tx += tw + S(2);
-        }
-        y += S(32);
     } else {
         A.g.text({x, y, x + w, y + S(30)}, L"Настройки проекта", A.fTitle, C::text);
         y += S(42);
@@ -2788,26 +2884,28 @@ static void drawRight() {
                 sectionTitle(x, y, w, L"Поворот и отражение");
                 int b3 = (w - S(12)) / 3;
                 button(R, {x, y, x + b3, y + S(32)}, L"90°", L"\uE7AD", 0, [C2] { if (Clip* c = C2()) { double lt2 = localT(*c); animSet(c->rotation, lt2, std::fmod(c->rotation.at(lt2) + 90 + 180, 360) - 180); commit(); } }, "rot90", L"Повернуть на 90°");
-                button(R, {x + b3 + S(6), y, x + 2 * b3 + S(6), y + S(32)}, L"\u21C6", nullptr, cl->flipH ? 3 : 0, [C2] { if (Clip* c = C2()) { c->flipH = !c->flipH; commit(); } }, "fliph", L"Отразить по горизонтали");
-                button(R, {x + 2 * b3 + S(12), y, x + w, y + S(32)}, L"\u21C5", nullptr, cl->flipV ? 3 : 0, [C2] { if (Clip* c = C2()) { c->flipV = !c->flipV; commit(); } }, "flipv", L"Отразить по вертикали");
+                button(R, {x + b3 + S(6), y, x + 2 * b3 + S(6), y + S(32)}, L"", L"\uE8AB", cl->flipH ? 3 : 0, [C2] { if (Clip* c = C2()) { c->flipH = !c->flipH; commit(); } }, "fliph", L"Отразить по горизонтали");
+                button(R, {x + 2 * b3 + S(12), y, x + w, y + S(32)}, L"", L"\uE8CB", cl->flipV ? 3 : 0, [C2] { if (Clip* c = C2()) { c->flipV = !c->flipV; commit(); } }, "flipv", L"Отразить по вертикали");
                 y += S(44);
-                sectionTitle(x, y, w, L"Кадрирование");
-                auto cropSlider = [&](const wchar_t* lab, double Clip::*f) {
-                    slider(R, {x, y, x + w, y + S(40)}, lab, cl->*f, 0, 0.45, 1, 0, [C2, f, liveOrCommit](double v, bool fin) { if (Clip* c = C2()) { c->*f = std::round(v * 200) / 200; liveOrCommit(fin); } });
-                    y += S(44);
-                };
-                cropSlider(L"Слева", &Clip::cropL); cropSlider(L"Справа", &Clip::cropR); cropSlider(L"Сверху", &Clip::cropT); cropSlider(L"Снизу", &Clip::cropB);
-                sectionTitle(x, y, w, L"Фон под клипом");
-                y += chips(R, x, y, w, {{"", L"Нет"}, {"blur", L"Размытие"}, {"color", L"Цвет"}}, cl->bgFill, [C2](const std::string& v) { if (Clip* c = C2()) { c->bgFill = v; commit(); } }, "bgfill") + S(10);
-                if (cl->bgFill == "blur") { slider(R, {x, y, x + w, y + S(40)}, L"Сила размытия", cl->bgBlur, 0, 1, 1, 0.6, [C2, liveOrCommit](double v, bool f) { if (Clip* c = C2()) { c->bgBlur = v; liveOrCommit(f); } }); y += S(48); }
-                if (cl->bgFill == "color") { y += swatches(R, x, y, w, cl->bgColor, false, [C2](RGBA v) { if (Clip* c = C2()) { c->bgColor = v; commit(); } }, "bgcol") + S(12); }
-                hint(x, y, w, L"«Размытие» — для вертикального видео из горизонтального: края заполняются размытой копией.", 34);
+                if (section(R, x, y, w, L"Кадрирование", "crop", false, cl->cropL + cl->cropR + cl->cropT + cl->cropB > 0)) {
+                    auto cropSlider = [&](const wchar_t* lab, double Clip::*f) {
+                        slider(R, {x, y, x + w, y + S(40)}, lab, cl->*f, 0, 0.45, 1, 0, [C2, f, liveOrCommit](double v, bool fin) { if (Clip* c = C2()) { c->*f = std::round(v * 200) / 200; liveOrCommit(fin); } });
+                        y += S(44);
+                    };
+                    cropSlider(L"Слева", &Clip::cropL); cropSlider(L"Справа", &Clip::cropR); cropSlider(L"Сверху", &Clip::cropT); cropSlider(L"Снизу", &Clip::cropB);
+                }
+                if (section(R, x, y, w, L"Фон под клипом", "bgfill", false, !cl->bgFill.empty())) {
+                    y += chips(R, x, y, w, {{"", L"Нет"}, {"blur", L"Размытие"}, {"color", L"Цвет"}}, cl->bgFill, [C2](const std::string& v) { if (Clip* c = C2()) { c->bgFill = v; commit(); } }, "bgfill") + S(10);
+                    if (cl->bgFill == "blur") { slider(R, {x, y, x + w, y + S(40)}, L"Сила размытия", cl->bgBlur, 0, 1, 1, 0.6, [C2, liveOrCommit](double v, bool f) { if (Clip* c = C2()) { c->bgBlur = v; liveOrCommit(f); } }); y += S(48); }
+                    if (cl->bgFill == "color") { y += swatches(R, x, y, w, cl->bgColor, false, [C2](RGBA v) { if (Clip* c = C2()) { c->bgColor = v; commit(); } }, "bgcol") + S(12); }
+                    hint(x, y, w, L"«Размытие» — для вертикального видео из горизонтального: края заполняются размытой копией.", 34);
+                }
             }
-            sectionTitle(x, y, w, L"Режим наложения");
-            y += chips(R, x, y, w, {{"normal", L"Обычный"}, {"screen", L"Экран"}, {"multiply", L"Умножение"}, {"overlay", L"Перекрытие"}, {"add", L"Добавление"}, {"lighten", L"Светлее"}, {"darken", L"Темнее"}, {"soft_light", L"Мягкий свет"}, {"difference", L"Разница"}},
-                       cl->blend.empty() ? "normal" : cl->blend, [C2](const std::string& v) { if (Clip* c = C2()) { c->blend = v; commit(); } }, "blend") + S(12);
-            if (cl->type == ClipType::Video) {
-                sectionTitle(x, y, w, L"Стабилизация");
+            if (section(R, x, y, w, L"Режим наложения", "blend", false, !cl->blend.empty() && cl->blend != "normal")) {
+                y += chips(R, x, y, w, {{"normal", L"Обычный"}, {"screen", L"Экран"}, {"multiply", L"Умножение"}, {"overlay", L"Перекрытие"}, {"add", L"Добавление"}, {"lighten", L"Светлее"}, {"darken", L"Темнее"}, {"soft_light", L"Мягкий свет"}, {"difference", L"Разница"}},
+                           cl->blend.empty() ? "normal" : cl->blend, [C2](const std::string& v) { if (Clip* c = C2()) { c->blend = v; commit(); } }, "blend") + S(12);
+            }
+            if (cl->type == ClipType::Video && section(R, x, y, w, L"Стабилизация", "stab", false, !cl->stabData.empty())) {
                 if (cl->stabData.empty()) {
                     std::string cid = cl->id;
                     button(R, {x, y, x + w, y + S(34)}, L"Стабилизировать", L"\uE7C9", 1, [cid] {
@@ -3092,15 +3190,16 @@ static void drawRight() {
             y += S(46);
             slider(R, {x, y, x + w, y + S(40)}, L"Насыщенность", cl->saturation, 0, 2, 1, 1, [C2, liveOrCommit](double v, bool f) { if (Clip* c = C2()) { c->saturation = v; liveOrCommit(f); } });
             y += S(50);
-            sectionTitle(x, y, w, L"Баланс и тон");
             auto cs = [&](const wchar_t* lab, double Clip::*f, double lo, double hi, int mode, double def) {
                 slider(R, {x, y, x + w, y + S(40)}, lab, cl->*f, lo, hi, mode, def, [C2, f, liveOrCommit](double v, bool fin) { if (Clip* c = C2()) { c->*f = v; liveOrCommit(fin); } });
                 y += S(44);
             };
-            cs(L"Температура", &Clip::temperature, -1, 1, 5, 0); cs(L"Оттенок", &Clip::tint, -1, 1, 5, 0); cs(L"Цветовой тон", &Clip::hue, -180, 180, 3, 0);
-            cs(L"Света", &Clip::highlights, -1, 1, 5, 0); cs(L"Тени", &Clip::shadows, -1, 1, 5, 0);
-            cs(L"Виньетка", &Clip::vignette, -1, 1, 5, 0); cs(L"Резкость", &Clip::sharpen, 0, 2, 1, 0);
-            sectionTitle(x, y, w, L"Кривая");
+            if (section(R, x, y, w, L"Баланс и тон", "balance", false, cl->temperature || cl->tint || cl->hue || cl->highlights || cl->shadows || cl->vignette || cl->sharpen)) {
+                cs(L"Температура", &Clip::temperature, -1, 1, 5, 0); cs(L"Оттенок", &Clip::tint, -1, 1, 5, 0); cs(L"Цветовой тон", &Clip::hue, -180, 180, 3, 0);
+                cs(L"Света", &Clip::highlights, -1, 1, 5, 0); cs(L"Тени", &Clip::shadows, -1, 1, 5, 0);
+                cs(L"Виньетка", &Clip::vignette, -1, 1, 5, 0); cs(L"Резкость", &Clip::sharpen, 0, 2, 1, 0);
+            }
+            if (section(R, x, y, w, L"Кривая и LUT", "curvelut", false, !cl->curve.empty() || !cl->lut.empty())) {
             std::string curvePreset;
             auto curveIs = [&](std::vector<std::pair<double, double>> v) { return cl->curve == v; };
             std::vector<std::pair<double, double>> sCurve = {{0.25, 0.18}, {0.75, 0.82}}, soft = {{0.25, 0.3}, {0.75, 0.72}}, faded = {{0.0, 0.08}, {1.0, 0.92}}, lift = {{0.2, 0.3}};
@@ -3110,7 +3209,7 @@ static void drawRight() {
                 c->curve = v == "s" ? sCurve : v == "soft" ? soft : v == "faded" ? faded : v == "lift" ? lift : std::vector<std::pair<double, double>>{};
                 commit();
             }, "curve") + S(12);
-            sectionTitle(x, y, w, L"LUT (.cube)");
+            hint(x, y, w, L"LUT (.cube) — готовая цветокоррекция из DaVinci, Premiere и других программ.", 18);
             if (cl->lut.empty()) {
                 button(R, {x, y, x + w, y + S(32)}, L"Загрузить LUT…", I::open, 0, [C2] {
                     wchar_t buf[MAX_PATH] = {0};
@@ -3124,6 +3223,7 @@ static void drawRight() {
                 y += S(46);
                 button(R, {x, y, x + w, y + S(30)}, L"Убрать LUT", I::close, 0, [C2] { if (Clip* c = C2()) { c->lut.clear(); commit(); } }, "lutdel");
                 y += S(40);
+            }
             }
             button(R, {x, y, x + w, y + S(32)}, L"Сбросить цвет", L"", 0, [C2] { Clip* c = C2(); if (!c) return; c->filter.clear(); c->brightness = 0; c->contrast = 1; c->saturation = 1; c->temperature = c->tint = c->hue = c->highlights = c->shadows = c->vignette = c->sharpen = 0; c->curve.clear(); c->lut.clear(); commit(); }, "resetcol");
             y += S(42);
@@ -3154,6 +3254,13 @@ static void drawRight() {
     }
     if (!editShown) syncEdit(nullptr, {});
     A.propContentH = (y + A.propScroll) - y0 + S(16);
+    {   // content fades in when the selection or the tab changes
+        std::string key = A.selId + "|" + A.rightTab;
+        size_t fid = hid("rpfade");
+        if (key != A.rpKey) { if (!A.rpKey.empty() || !A.selId.empty()) tweenStart(fid, 0.f, 1.f); A.rpKey = key; }
+        float f = tween(fid, 1.f, RRight, 0.06f);
+        if (f < 0.995f) A.g.fill(body, C::panel, 1 - f);
+    }
     A.g.pop();
     A.propViewH = body.bottom - body.top;
     {
@@ -4007,7 +4114,9 @@ static void drawOverlay() {
     }
     if (A.subPanel && !A.home) drawSubPanel();
     else if (modal && !A.home) {
-        A.g.fill(A.rc[ROverlay], 0x000000, 0.6f);
+        if (!A.modalPrev) tweenStart(hid("modalin"), 0.f, 1.f);
+        float mf = tween(hid("modalin"), 1.f, ROverlay, 0.05f);
+        A.g.fill(A.rc[ROverlay], 0x000000, 0.6f * mf);
         bool vidFmt0 = A.exFormat == "mp4" || A.exFormat == "mov" || A.exFormat == "mkv";
         int cw = S(480), ch = S(A.exporting || A.exDone ? 210 : A.exFormat == "audio" ? 250 : 316 + (vidFmt0 ? 120 : 0) + (A.exFormat == "mov" || A.exFormat == "webm" ? 44 : 0));
         std::wstring exMsg;
@@ -4017,7 +4126,8 @@ static void drawOverlay() {
             exMsgH = textHeight(exMsg, A.fSmall, cw - S(48));
             ch += std::max(0, exMsgH - S(50));
         }
-        RECT r{(A.W - cw) / 2, (A.H - ch) / 2, (A.W + cw) / 2, (A.H + ch) / 2};
+        int slide = (int)std::lround((1 - mf) * S(18));
+        RECT r{(A.W - cw) / 2, (A.H - ch) / 2 + slide, (A.W + cw) / 2, (A.H + ch) / 2 + slide};
         addHit(ROverlay, A.rc[ROverlay], hid("ovbg"), [](const MouseEv&) {});
         A.g.round(r, (float)S(16), C::panel2);
         A.g.round(r, (float)S(16), C::border, 1, (float)S(1));
@@ -4231,6 +4341,11 @@ static void paint(HDC hdc) {
         A.g.reset();
     }
     A.dirty = 0;
+    A.modalPrev = A.exportPanel || A.exporting || A.exDone || A.subPanel;
+    if (nowSec() - A.twPrune > 10) {  // forget widgets not drawn for a while
+        A.twPrune = nowSec();
+        for (auto it = A.tw.begin(); it != A.tw.end();) { if (A.twPrune - it->second.t > 10) it = A.tw.erase(it); else ++it; }
+    }
     GdiFlush();
     double bt0 = nowSec();
     RECT u{0, 0, 0, 0};
@@ -4378,6 +4493,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
             break;
         case WM_TIMER:
+            if (w == 9) {  // UI animations: repaint what is still moving
+                unsigned m = A.animMask; A.animMask = 0;
+                if (!m) { KillTimer(h, 9); A.animTimer = false; } else invalidate(m);
+                return 0;
+            }
             if (w == 1) checkExternalChange();
             if (w == 8) {  // recording: countdown, timer and level meter
                 if (A.recState == 1 && nowSec() >= A.recCountEnd) recGo();
