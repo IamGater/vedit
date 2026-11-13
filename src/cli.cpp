@@ -1,0 +1,404 @@
+// vedit — command-line interface for scripted / AI-driven editing.
+#include "export.hpp"
+#include "audio.hpp"
+#include <windows.h>
+#include <shellapi.h>
+#include <cstdio>
+#include <cmath>
+#include <algorithm>
+#include <iostream>
+#include <io.h>
+#include <psapi.h>
+
+using namespace ve;
+
+static const char* USAGE = R"(vedit — scriptable video editor (projects are JSON, see `vedit schema`)
+
+PROJECT
+  vedit new <project.json> [--width 1920] [--height 1080] [--fps 30] [--bg #000]
+  vedit info <project.json> [--json]          timeline summary (clip ids, times)
+  vedit validate <project.json>               report problems (missing media, overlaps...)
+EDIT  (every command saves the project; times are seconds on the timeline)
+  vedit add   <p> <media> [--track V1] [--start S] [--in S] [--duration S] [--id name] [key=value ...]
+  vedit text  <p> "<text>" [--start S] [--duration S] [--track T1] [key=value ...]
+  vedit set   <p> <clipId> key=value [key=value ...]   e.g. scale=1.2 transition=crossfade crop.left=0.1
+  vedit split <p> <clipId> <time>
+  vedit rm    <p> <clipId> [--ripple]
+  vedit move  <p> <clipId> <start> [--track V2]
+  vedit cut   <p> <from> <to>                 ripple-delete a time range on all tracks
+  vedit apply <p> <ops.json | ->              batch of operations, atomic (see `vedit schema`)
+LOOK
+  vedit frame <p> <time> <out.png> [--width 960]        render one frame (identical to export)
+  vedit sheet <p> <out.png> [--count 12 | --every 2] [--cols 4] [--width 320]   contact sheet
+  vedit probe <media...>                       duration, size, fps, audio
+  vedit scenes <media> [--threshold 0.3]       scene-change timestamps (needs ffmpeg)
+  vedit silence <media> [--noise -35] [--min 0.5]   silent ranges (needs ffmpeg)
+RENDER
+  vedit render <p> <out.mp4|.mov|.mkv|.webm|.gif|.mp3|.wav> [--crf 20] [--preset medium]
+               [--encoder libx264|h264_nvenc|hevc_nvenc|libx265] [--width W] [--from S] [--to S]
+  vedit schema                                 full project format + ops reference
+)";
+
+extern const char* SCHEMA_TEXT;
+
+struct Args {
+    std::vector<std::string> pos;
+    std::vector<std::pair<std::string, std::string>> kv;  // key=value pairs
+    std::vector<std::pair<std::string, std::string>> flags;
+    bool has(const std::string& f) const { for (auto& x : flags) if (x.first == f) return true; return false; }
+    std::string flag(const std::string& f, const std::string& def = {}) const { for (auto& x : flags) if (x.first == f) return x.second; return def; }
+    double num(const std::string& f, double def) const { std::string v = flag(f); return v.empty() ? def : atof(v.c_str()); }
+};
+
+static const char* BOOL_FLAGS[] = {"--json", "--ripple", "--force"};
+
+static bool isKv(const std::string& s) {
+    size_t eq = s.find('=');
+    if (eq == std::string::npos || eq == 0) return false;
+    for (size_t i = 0; i < eq; i++) if (!(isalnum((unsigned char)s[i]) || s[i] == '_' || s[i] == '.')) return false;
+    return true;
+}
+
+static Args parseArgs(int argc, char** argv, int from) {
+    Args a;
+    for (int i = from; i < argc; i++) {
+        std::string s = argv[i];
+        if (s.size() > 2 && s[0] == '-' && s[1] == '-') {
+            bool isBool = false;
+            for (auto b : BOOL_FLAGS) if (s == b) isBool = true;
+            size_t eq = s.find('=');
+            if (eq != std::string::npos) a.flags.push_back({s.substr(0, eq), s.substr(eq + 1)});
+            else if (isBool || i + 1 >= argc) a.flags.push_back({s, "1"});
+            else a.flags.push_back({s, argv[++i]});
+        } else if (isKv(s) && !a.pos.empty()) {
+            size_t eq = s.find('=');
+            a.kv.push_back({s.substr(0, eq), s.substr(eq + 1)});
+        } else a.pos.push_back(s);
+    }
+    return a;
+}
+
+static Json parseValue(const std::string& v) {
+    Json j;
+    if (Json::parse(v, j)) return j;
+    return Json(v);
+}
+static Json kvToFields(const Args& a) {
+    Json f = Json::object();
+    for (auto& [k, v] : a.kv) {
+        size_t dot = k.find('.');
+        if (dot != std::string::npos) {
+            Json& o = f[k.substr(0, dot)];
+            if (!o.isObj()) o = Json::object();
+            o[k.substr(dot + 1)] = parseValue(v);
+        } else f[k] = parseValue(v);
+    }
+    return f;
+}
+
+static int fail(const std::string& m) { fprintf(stderr, "error: %s\n", m.c_str()); return 1; }
+
+static bool loadP(const std::string& path, Project& p) {
+    std::string err;
+    if (!p.load(path, err)) { fail(err); return false; }
+    return true;
+}
+static int saveP(Project& p) {
+    if (!p.save()) return fail("cannot write " + p.path);
+    for (auto& w : validateProject(p)) fprintf(stderr, "warning: %s\n", w.c_str());
+    return 0;
+}
+
+static std::string clipLine(const Project& p, const Clip& c) {
+    char b[512];
+    snprintf(b, sizeof b, "  %-10s %-5s %8s - %-8s (%ss)", c.id.c_str(), clipTypeName(c.type), fmtNum(c.start).c_str(), fmtNum(c.end()).c_str(), fmtNum(c.duration).c_str());
+    std::string s = b;
+    if (c.type == ClipType::Text) {
+        std::string t = c.text.size() > 60 ? c.text.substr(0, 60) + "..." : c.text;
+        for (size_t k; (k = t.find('\n')) != std::string::npos;) t.replace(k, 1, " / ");
+        s += "  \"" + t + "\"";
+    }
+    else if (c.type == ClipType::Color) s += "  " + colorToHex(c.fill);
+    else {
+        s += "  " + c.src;
+        if (c.type != ClipType::Image) s += " in=" + fmtNum(c.in);
+    }
+    if (c.speed != 1) s += " speed=" + fmtNum(c.speed);
+    if (c.volume != 1) s += " vol=" + fmtNum(c.volume);
+    if (c.mute) s += " muted";
+    if (!c.transition.type.empty()) s += " transition=" + c.transition.type + "/" + fmtNum(c.transition.dur);
+    if (!c.animIn.type.empty()) s += " in:" + c.animIn.type;
+    if (!c.animOut.type.empty()) s += " out:" + c.animOut.type;
+    if (!c.filter.empty()) s += " filter=" + c.filter;
+    if (c.x.animated() || c.y.animated() || c.scale.animated() || c.opacity.animated() || c.rotation.animated() || c.vol.animated()) s += " [keyframes]";
+    (void)p;
+    return s;
+}
+
+static int cmdInfo(const Args& a) {
+    Project p;
+    if (!loadP(a.pos[0], p)) return 1;
+    if (a.has("--json")) { printf("%s\n", p.toJson().dump(2).c_str()); return 0; }
+    printf("project %s\n  %dx%d @ %sfps, duration %ss (%s), bg %s\n", p.path.c_str(), p.settings.width, p.settings.height,
+           fmtNum(p.settings.fps).c_str(), fmtNum(p.duration()).c_str(), fmtTime(p.duration()).c_str(), colorToHex(p.settings.background).c_str());
+    printf("tracks (visual tracks listed bottom -> top; later = drawn on top):\n");
+    for (auto& t : p.tracks) {
+        printf("%s [%s]%s%s  %zu clips\n", t.id.c_str(), t.audio ? "audio" : "video", t.muted ? " muted" : "", t.hidden ? " hidden" : "", t.clips.size());
+        for (auto& c : t.clips) printf("%s\n", clipLine(p, c).c_str());
+    }
+    return 0;
+}
+
+static int cmdProbe(const Args& a) {
+    Json arr = Json::array();
+    for (auto& f : a.pos) {
+        MediaInfo m = probeMedia(absPath(f));
+        Json j = Json::object();
+        j["path"] = f;
+        j["ok"] = m.ok;
+        if (!m.ok) j["error"] = m.error;
+        else {
+            j["type"] = m.isImage ? "image" : m.hasVideo ? "video" : "audio";
+            if (!m.isImage) j["duration"] = m.duration;
+            if (m.hasVideo) { j["width"] = m.width; j["height"] = m.height; }
+            if (m.fps > 0) j["fps"] = m.fps;
+            j["has_audio"] = m.hasAudio;
+            if (m.hasAudio) { j["sample_rate"] = m.sampleRate; j["channels"] = m.channels; }
+        }
+        arr.push(j);
+    }
+    printf("%s\n", (arr.size() == 1 ? arr[(size_t)0] : arr).dump(2).c_str());
+    return 0;
+}
+
+static int runFfmpegAnalysis(const std::string& media, const std::string& filterArgs, std::string& out) {
+    std::string ff = findTool("ffmpeg");
+    if (ff.empty()) { fail("ffmpeg not found"); return -1; }
+    std::string cmd = "\"" + ff + "\" -hide_banner -nostats -i \"" + absPath(media) + "\" " + filterArgs + " -f null -";
+    return runCapture(cmd, out);
+}
+
+static int cmdScenes(const Args& a) {
+    double th = a.num("--threshold", 0.3);
+    std::string out;
+    if (runFfmpegAnalysis(a.pos[0], "-an -vf \"select='gt(scene," + fmtNum(th) + ")',showinfo\"", out) < 0) return 1;
+    Json arr = Json::array();
+    size_t pos = 0;
+    while ((pos = out.find("pts_time:", pos)) != std::string::npos) {
+        pos += 9;
+        arr.push(atof(out.c_str() + pos));
+    }
+    printf("%s\n", arr.dump(2).c_str());
+    return 0;
+}
+
+static int cmdSilence(const Args& a) {
+    std::string out;
+    std::string f = "-vn -af silencedetect=noise=" + fmtNum(a.num("--noise", -35)) + "dB:d=" + fmtNum(a.num("--min", 0.5));
+    if (runFfmpegAnalysis(a.pos[0], f, out) < 0) return 1;
+    Json arr = Json::array();
+    size_t pos = 0;
+    double start = -1;
+    for (;;) {
+        size_t s = out.find("silence_start: ", pos), e = out.find("silence_end: ", pos);
+        if (s == std::string::npos && e == std::string::npos) break;
+        if (s != std::string::npos && (e == std::string::npos || s < e)) { start = atof(out.c_str() + s + 15); pos = s + 15; }
+        else {
+            double end = atof(out.c_str() + e + 13); pos = e + 13;
+            Json r = Json::array(); r.push(std::max(0.0, start)); r.push(end); arr.push(r);
+            start = -1;
+        }
+    }
+    if (start >= 0) { MediaInfo m = probeMedia(absPath(a.pos[0])); Json r = Json::array(); r.push(start); r.push(m.duration); arr.push(r); }
+    printf("%s\n", arr.dump(2).c_str());
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    SetConsoleOutputCP(CP_UTF8);
+    // re-read args as UTF-8 (argv is in the ANSI code page)
+    int wargc; LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    std::vector<std::string> u8; std::vector<char*> ptrs;
+    for (int i = 0; i < wargc; i++) u8.push_back(narrow(wargv[i]));
+    for (auto& s : u8) ptrs.push_back(s.data());
+    argc = wargc; argv = ptrs.data();
+    if (argc < 2 || !strcmp(argv[1], "help") || !strcmp(argv[1], "--help") || !strcmp(argv[1], "-h")) { printf("%s", USAGE); return 0; }
+    mediaInit();
+    std::string cmd = argv[1];
+    Args a = parseArgs(argc, argv, 2);
+    auto need = [&](size_t n, const char* usage) { if (a.pos.size() < n) { fprintf(stderr, "usage: vedit %s\n", usage); return false; } return true; };
+    std::string err;
+
+    if (cmd == "_memtest") {  // internal: decoder memory benchmark
+        auto priv = [] { PROCESS_MEMORY_COUNTERS_EX pm{}; GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pm, sizeof pm); return pm.PrivateUsage / 1048576.0; };
+        printf("start %.1f MB\n", priv());
+        std::vector<std::unique_ptr<VideoDecoder>> v;
+        int n = (int)a.num("--n", 3), th = (int)a.num("--threads", 2), mw = (int)a.num("--max", 1280);
+        for (int i = 0; i < n; i++) { v.push_back(std::make_unique<VideoDecoder>()); v.back()->open(absPath(a.pos[0]), mw, mw * 9 / 16, th); }
+        for (int f = 0; f < 60; f++) for (auto& d : v) d->frameAt(f / 30.0);
+        printf("%d decoders: %.1f MB (%.1f per decoder)\n", n, priv(), priv() / n);
+        return 0;
+    }
+    if (cmd == "schema") { printf("%s", SCHEMA_TEXT); return 0; }
+    if (cmd == "new") {
+        if (!need(1, "new <project.json> [--width --height --fps --bg]")) return 2;
+        if (fileExists(a.pos[0]) && !a.has("--force")) return fail(a.pos[0] + " exists (use --force to overwrite)");
+        Project p;
+        p.settings.width = (int)a.num("--width", 1920) & ~1;
+        p.settings.height = (int)a.num("--height", 1080) & ~1;
+        p.settings.fps = a.num("--fps", 30);
+        if (a.has("--bg") && !parseColor(a.flag("--bg"), p.settings.background)) return fail("bad --bg color");
+        Track v; v.id = "V1"; p.tracks.push_back(v);
+        Track au; au.id = "A1"; au.audio = true; p.tracks.push_back(au);
+        if (!p.save(a.pos[0])) return fail("cannot write " + a.pos[0]);
+        printf("created %s (%dx%d @ %sfps)\n", p.path.c_str(), p.settings.width, p.settings.height, fmtNum(p.settings.fps).c_str());
+        return 0;
+    }
+    if (cmd == "info") { if (!need(1, "info <project.json> [--json]")) return 2; return cmdInfo(a); }
+    if (cmd == "probe") { if (!need(1, "probe <media...>")) return 2; return cmdProbe(a); }
+    if (cmd == "scenes") { if (!need(1, "scenes <media> [--threshold 0.3]")) return 2; return cmdScenes(a); }
+    if (cmd == "silence") { if (!need(1, "silence <media> [--noise -35] [--min 0.5]")) return 2; return cmdSilence(a); }
+    if (cmd == "validate") {
+        if (!need(1, "validate <project.json>")) return 2;
+        Project p; if (!loadP(a.pos[0], p)) return 1;
+        auto w = validateProject(p);
+        for (auto& s : w) printf("warning: %s\n", s.c_str());
+        printf(w.empty() ? "ok\n" : "%zu warning(s)\n", w.size());
+        return w.empty() ? 0 : 3;
+    }
+
+    Project p;
+    if (cmd == "add") {
+        if (!need(2, "add <project> <media> [--track] [--start] [--in] [--duration] [--id] [key=value...]")) return 2;
+        if (!loadP(a.pos[0], p)) return 1;
+        Json op = kvToFields(a);
+        op["op"] = "add"; op["src"] = a.pos[1];
+        if (a.has("--track")) op["track"] = a.flag("--track");
+        if (a.has("--start")) op["start"] = a.num("--start", 0);
+        if (a.has("--in")) op["in"] = a.num("--in", 0);
+        if (a.has("--duration")) op["duration"] = a.num("--duration", 0);
+        if (a.has("--id")) op["id"] = a.flag("--id");
+        if (a.has("--ripple")) op["ripple"] = true;
+        Json ops = Json::array(); ops.push(op);
+        std::vector<std::string> log;
+        if (!ops::apply(p, ops, log, err)) return fail(err);
+        printf("%s\n", log.back().c_str());
+        return saveP(p);
+    }
+    if (cmd == "text") {
+        if (!need(2, "text <project> \"text\" [--start] [--duration] [--track] [key=value...]")) return 2;
+        if (!loadP(a.pos[0], p)) return 1;
+        Json op = kvToFields(a);
+        op["op"] = "text"; op["text"] = a.pos[1];
+        op["start"] = a.num("--start", 0); op["duration"] = a.num("--duration", 3);
+        if (a.has("--track")) op["track"] = a.flag("--track");
+        if (a.has("--id")) op["id"] = a.flag("--id");
+        Json ops = Json::array(); ops.push(op);
+        std::vector<std::string> log;
+        if (!ops::apply(p, ops, log, err)) return fail(err);
+        printf("%s\n", log.back().c_str());
+        return saveP(p);
+    }
+    if (cmd == "set") {
+        if (!need(2, "set <project> <clipId> key=value ...")) return 2;
+        if (!loadP(a.pos[0], p)) return 1;
+        if (a.kv.empty()) return fail("nothing to set (use key=value)");
+        if (!ops::patch(p, a.pos[1], kvToFields(a), err)) return fail(err);
+        printf("updated %s\n%s\n", a.pos[1].c_str(), clipLine(p, *p.findClip(a.pos[1])).c_str());
+        return saveP(p);
+    }
+    if (cmd == "split") {
+        if (!need(3, "split <project> <clipId> <time>")) return 2;
+        if (!loadP(a.pos[0], p)) return 1;
+        std::string nid;
+        if (!ops::split(p, a.pos[1], atof(a.pos[2].c_str()), &nid, err)) return fail(err);
+        printf("split %s -> %s\n", a.pos[1].c_str(), nid.c_str());
+        return saveP(p);
+    }
+    if (cmd == "rm" || cmd == "delete") {
+        if (!need(2, "rm <project> <clipId> [--ripple]")) return 2;
+        if (!loadP(a.pos[0], p)) return 1;
+        for (size_t i = 1; i < a.pos.size(); i++)
+            if (!ops::remove(p, a.pos[i], a.has("--ripple"), err)) return fail(err);
+        printf("deleted\n");
+        return saveP(p);
+    }
+    if (cmd == "move") {
+        if (!need(3, "move <project> <clipId> <start> [--track]")) return 2;
+        if (!loadP(a.pos[0], p)) return 1;
+        if (!ops::move(p, a.pos[1], atof(a.pos[2].c_str()), a.flag("--track"), err)) return fail(err);
+        printf("moved %s\n", a.pos[1].c_str());
+        return saveP(p);
+    }
+    if (cmd == "cut") {
+        if (!need(3, "cut <project> <from> <to>")) return 2;
+        if (!loadP(a.pos[0], p)) return 1;
+        if (!ops::rippleCut(p, atof(a.pos[1].c_str()), atof(a.pos[2].c_str()), err)) return fail(err);
+        printf("cut %s-%s, new duration %ss\n", a.pos[1].c_str(), a.pos[2].c_str(), fmtNum(p.duration()).c_str());
+        return saveP(p);
+    }
+    if (cmd == "apply") {
+        if (!need(2, "apply <project> <ops.json | ->")) return 2;
+        if (!loadP(a.pos[0], p)) return 1;
+        std::string text;
+        if (a.pos[1] == "-") { std::string line; while (std::getline(std::cin, line)) text += line + "\n"; }
+        else if (!readFile(a.pos[1], text)) return fail("cannot read " + a.pos[1]);
+        Json ops;
+        if (!Json::parse(text, ops, &err)) return fail("ops JSON: " + err);
+        std::vector<std::string> log;
+        if (!ops::apply(p, ops, log, err)) return fail(err + " (nothing was changed)");
+        for (auto& l : log) printf("%s\n", l.c_str());
+        return saveP(p);
+    }
+    if (cmd == "frame") {
+        if (!need(3, "frame <project> <time> <out.png> [--width 960]")) return 2;
+        if (!loadP(a.pos[0], p)) return 1;
+        Frame f;
+        int w = (int)a.num("--width", std::min(960, p.settings.width));
+        renderStill(p, atof(a.pos[1].c_str()), w, 0, f);
+        if (!savePNG(a.pos[2], f)) return fail("cannot write " + a.pos[2]);
+        printf("wrote %s (%dx%d)\n", a.pos[2].c_str(), f.w, f.h);
+        return 0;
+    }
+    if (cmd == "sheet") {
+        if (!need(2, "sheet <project> <out.png> [--count 12 | --every S] [--cols 4] [--width 320]")) return 2;
+        if (!loadP(a.pos[0], p)) return 1;
+        double d = p.duration();
+        if (d <= 0) return fail("empty timeline");
+        std::vector<double> times;
+        if (a.has("--every")) { double e = std::max(0.05, a.num("--every", 2)); for (double t = 0; t < d && times.size() < 200; t += e) times.push_back(t); }
+        else { int n = std::max(1, (int)a.num("--count", 12)); for (int i = 0; i < n; i++) times.push_back(d * (i + 0.5) / n); }
+        Frame f;
+        renderContactSheet(p, times, (int)a.num("--cols", 4), (int)a.num("--width", 320), f);
+        if (!savePNG(a.pos[1], f)) return fail("cannot write " + a.pos[1]);
+        printf("wrote %s (%zu frames, %dx%d)\n", a.pos[1].c_str(), times.size(), f.w, f.h);
+        return 0;
+    }
+    if (cmd == "render" || cmd == "export") {
+        if (!need(2, "render <project> <out.mp4> [--crf] [--preset] [--encoder] [--width] [--from] [--to]")) return 2;
+        if (!loadP(a.pos[0], p)) return 1;
+        for (auto& w : validateProject(p)) fprintf(stderr, "warning: %s\n", w.c_str());
+        ExportOptions o;
+        o.out = absPath(a.pos[1]);
+        o.crf = (int)a.num("--crf", 20);
+        o.preset = a.flag("--preset", "medium");
+        o.encoder = a.flag("--encoder");
+        o.width = (int)a.num("--width", 0);
+        o.from = a.num("--from", 0);
+        o.to = a.num("--to", -1);
+        double t0 = nowSec();
+        int lastPct = -1;
+        bool tty = _isatty(_fileno(stderr));
+        bool ok = exportProject(p, o, [&](double f) {
+            int pct = (int)(f * 100);
+            if (pct != lastPct && (tty || pct % 10 == 0)) { fprintf(stderr, tty ? "\rrendering %3d%%" : "rendering %d%%\n", pct); lastPct = pct; }
+            return true;
+        }, err);
+        if (tty) fprintf(stderr, "\n");
+        if (!ok) return fail(err);
+        printf("rendered %s (%ss of video in %.1fs)\n", o.out.c_str(), fmtNum((o.to > 0 ? o.to : p.duration()) - o.from).c_str(), nowSec() - t0);
+        return 0;
+    }
+    fprintf(stderr, "unknown command '%s'\n\n%s", cmd.c_str(), USAGE);
+    return 2;
+}

@@ -1,0 +1,56 @@
+# Editing video with VEdit (guide for AI agents)
+
+VEdit projects are plain JSON. You edit them with `bin/vedit.exe` (or by writing the JSON yourself),
+check the result visually with `vedit sheet` / `vedit frame`, and render with `vedit render`.
+A human may have the GUI (`VEditStudio.exe project.json`) open — it live-reloads every change you make.
+
+Run `vedit schema` for the complete format + operation reference (always up to date with the binary).
+
+## Workflow
+
+1. **Inspect media** — `vedit probe media/*.mp4` → duration, size, fps, audio.
+   Find cut points: `vedit scenes clip.mp4 --threshold 0.3` (scene changes),
+   `vedit silence voice.wav --noise -35 --min 0.4` (silent ranges `[[start,end],...]`).
+2. **Create** — `vedit new p.json` (16:9 1080p) or `--width 1080 --height 1920` for Shorts/Reels/TikTok.
+3. **Edit in batches** — write an ops file and run `vedit apply p.json ops.json` (atomic: all or nothing),
+   or pipe it: `echo '[...]' | vedit apply p.json -`. Single-step commands also exist (`add`, `text`, `set`,
+   `split`, `rm`, `move`, `cut`).
+4. **Verify** — `vedit info p.json` (ids and times), `vedit validate p.json`,
+   `vedit sheet p.json sheet.png --every 1 --cols 5` then look at the PNG; `vedit frame p.json 12.5 f.png`.
+5. **Render** — `vedit render p.json out.mp4 [--crf 18] [--encoder h264_nvenc]` (also .webm .gif .mp3).
+
+## Key rules
+
+- Times are seconds. `start` = timeline position, `in` = source in-point, `duration` = timeline length,
+  source consumed = `duration * speed`.
+- Visual tracks: later tracks in the `tracks` array draw on top. Put text on its own track (the `text` op
+  does this automatically). Clips on one track must not overlap.
+- `x`, `y` are the clip centre in canvas fractions (0.5, 0.5 = centre). `scale` 1 = fit (`fit: contain`);
+  `fit: "cover"` fills the frame (use for vertical video from horizontal sources).
+- `transition` on clip B blends from the previous clip on the same track; the clips must touch
+  (B.start == A.end). Timing is preserved — A is extended under B automatically.
+- Keyframes: `"keyframes": {"scale": [[0,1],[4,1.15,"ease"]]}` — times relative to the clip start.
+  Ken Burns zoom = scale keyframes (+ x/y drift). Volume ducking = `volume` keyframes.
+- Removing pauses: `{"op":"cut","from":a,"to":b}` ripple-deletes a range on all tracks. Apply cuts from the
+  END of the timeline backwards so earlier times stay valid.
+- Every op response prints the new clip id (`added c7`); you can also choose ids: `"id":"intro"`.
+
+## Example: 3-clip montage with music and titles
+
+```json
+[
+  {"op":"add","src":"media/a.mp4","id":"shot1","in":2,"duration":4,"fit":"cover",
+   "keyframes":{"scale":[[0,1],[4,1.12,"ease"]]}},
+  {"op":"add","src":"media/b.mp4","id":"shot2","in":0,"duration":3.5,"transition":"crossfade","filter":"warm"},
+  {"op":"add","src":"media/c.jpg","id":"shot3","duration":3,"transition":{"type":"slide_left","duration":0.6},
+   "keyframes":{"scale":[[0,1.15],[3,1]]}},
+  {"op":"text","text":"SUMMER 2026","start":0.3,"duration":3,"size":140,"y":0.45,"anim_in":"pop","anim_out":"fade","shadow":true},
+  {"op":"text","text":"made with VEdit","start":7.6,"duration":2.9,"size":60,"y":0.88,"bg":"#000000a0","anim_in":"slide_up"},
+  {"op":"add","src":"media/music.mp3","track":"A1","start":0,"duration":10.5,"volume":0.6,"fade_out":1.5}
+]
+```
+
+Text clip fields: `text font size color bold italic align max_width bg stroke stroke_width shadow`.
+Animations (`anim_in`/`anim_out`): fade zoom_in zoom_out pop slide_up slide_down slide_left slide_right wipe typewriter.
+Transitions: crossfade fade_black slide_left/right/up/down wipe_left/right/up/down zoom.
+Filters: bw sepia vintage warm cool vivid fade dramatic; plus brightness/contrast/saturation.

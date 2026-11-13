@@ -1,0 +1,523 @@
+#include "project.hpp"
+#include "media.hpp"
+#include <algorithm>
+#include <cmath>
+#include <set>
+
+namespace ve {
+
+const char* easeName(Ease e) {
+    switch (e) { case Ease::InOut: return "ease"; case Ease::In: return "in"; case Ease::Out: return "out"; case Ease::Hold: return "hold"; default: return "linear"; }
+}
+Ease parseEase(const std::string& s) {
+    if (s == "ease" || s == "inout" || s == "ease-in-out" || s == "smooth") return Ease::InOut;
+    if (s == "in" || s == "ease-in") return Ease::In;
+    if (s == "out" || s == "ease-out") return Ease::Out;
+    if (s == "hold" || s == "step") return Ease::Hold;
+    return Ease::Linear;
+}
+double applyEase(Ease e, double x) {
+    x = std::clamp(x, 0.0, 1.0);
+    switch (e) {
+        case Ease::InOut: return x * x * (3 - 2 * x);
+        case Ease::In: return x * x;
+        case Ease::Out: return 1 - (1 - x) * (1 - x);
+        case Ease::Hold: return x < 1 ? 0 : 1;
+        default: return x;
+    }
+}
+double Anim::at(double t) const {
+    if (keys.empty()) return base;
+    if (t <= keys.front().t) return keys.front().v;
+    if (t >= keys.back().t) return keys.back().v;
+    for (size_t i = 0; i + 1 < keys.size(); i++) {
+        const Key& a = keys[i]; const Key& b = keys[i + 1];
+        if (t < b.t) {
+            double span = b.t - a.t;
+            double f = span > 1e-9 ? (t - a.t) / span : 1;
+            return a.v + (b.v - a.v) * applyEase(a.e, f);
+        }
+    }
+    return keys.back().v;
+}
+
+const char* clipTypeName(ClipType t) {
+    switch (t) { case ClipType::Image: return "image"; case ClipType::Audio: return "audio"; case ClipType::Text: return "text"; case ClipType::Color: return "color"; default: return "video"; }
+}
+bool isVisual(ClipType t) { return t != ClipType::Audio; }
+ClipType guessTypeFromPath(const std::string& path) {
+    std::string e = extLower(path);
+    static const std::set<std::string> img{"png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "webp", "heic", "jxr", "ico"};
+    static const std::set<std::string> aud{"mp3", "wav", "aac", "m4a", "flac", "ogg", "opus", "wma", "aiff", "aif"};
+    if (img.count(e)) return ClipType::Image;
+    if (aud.count(e)) return ClipType::Audio;
+    return ClipType::Video;
+}
+
+// ---------------- JSON <-> model ----------------
+static bool animFromJson(const Json& j, Anim& a) {
+    if (j.isNum()) { a.base = j.num(); a.keys.clear(); return true; }
+    return false;
+}
+static void keysFromJson(const Json& arr, Anim& a) {
+    a.keys.clear();
+    for (auto& k : arr.items()) {
+        Key key;
+        if (k.isArr()) {
+            key.t = k[0].num(); key.v = k[1].num();
+            if (k[2].isStr()) key.e = parseEase(k[2].str());
+        } else if (k.isObj()) {
+            key.t = k.get("t", 0.0); key.v = k.get("v", 0.0);
+            key.e = parseEase(k.get("ease", "linear"));
+        } else continue;
+        a.keys.push_back(key);
+    }
+    std::sort(a.keys.begin(), a.keys.end(), [](const Key& x, const Key& y) { return x.t < y.t; });
+    if (!a.keys.empty()) a.base = a.keys.front().v;
+}
+static Json keysToJson(const Anim& a) {
+    Json arr = Json::array();
+    for (auto& k : a.keys) {
+        Json e = Json::array();
+        e.push(k.t); e.push(k.v);
+        if (k.e != Ease::Linear) e.push(easeName(k.e));
+        arr.push(e);
+    }
+    return arr;
+}
+static void effectFromJson(const Json& j, Effect& e, double defDur) {
+    if (j.isStr()) { e.type = j.str(); e.dur = defDur; }
+    else if (j.isObj()) { e.type = j.get("type", ""); e.dur = j.get("duration", defDur); }
+    else if (j.isNull()) { e.type.clear(); }
+    if (e.type == "none") e.type.clear();
+}
+static Json effectToJson(const Effect& e, double defDur) {
+    if (std::fabs(e.dur - defDur) < 1e-9) return Json(e.type);
+    Json o = Json::object(); o["type"] = e.type; o["duration"] = e.dur; return o;
+}
+static bool colorField(const Json& j, const char* k, RGBA& c, std::string& err) {
+    if (!j.has(k)) return true;
+    if (!parseColor(j[k].str(), c)) { err = std::string("bad color for '") + k + "': " + j[k].dump(0); return false; }
+    return true;
+}
+
+bool clipFromJson(const Json& j, Clip& c, std::string& err) {
+    if (!j.isObj()) { err = "clip must be an object"; return false; }
+    c.id = j.get("id", c.id.c_str());
+    c.src = j.get("src", c.src.c_str());
+    c.note = j.get("note", c.note.c_str());
+    if (j.has("type")) {
+        std::string t = j["type"].str();
+        if (t == "video") c.type = ClipType::Video; else if (t == "image") c.type = ClipType::Image;
+        else if (t == "audio") c.type = ClipType::Audio; else if (t == "text") c.type = ClipType::Text;
+        else if (t == "color") c.type = ClipType::Color;
+        else { err = "unknown clip type '" + t + "'"; return false; }
+    } else if (j.has("text")) c.type = ClipType::Text;
+    else if (j.has("fill") && !j.has("src")) c.type = ClipType::Color;
+    else if (!c.src.empty()) c.type = guessTypeFromPath(c.src);
+    c.start = j.get("start", c.start);
+    c.in = j.get("in", c.in);
+    c.duration = j.get("duration", c.duration);
+    if (j.has("end") && !j.has("duration")) c.duration = j["end"].num() - c.start;
+    c.speed = j.get("speed", c.speed);
+    if (c.speed <= 0.01) c.speed = 0.01;
+    c.volume = j.get("volume", c.volume);
+    c.vol.base = c.volume;
+    c.mute = j.getBool("mute", c.mute);
+    c.fadeIn = j.get("fade_in", c.fadeIn);
+    c.fadeOut = j.get("fade_out", c.fadeOut);
+    animFromJson(j["x"], c.x); animFromJson(j["y"], c.y); animFromJson(j["scale"], c.scale);
+    animFromJson(j["rotation"], c.rotation); animFromJson(j["opacity"], c.opacity);
+    const Json& kf = j["keyframes"];
+    if (kf.isObj()) {
+        for (auto& [k, v] : kf.members()) {
+            Anim* a = k == "x" ? &c.x : k == "y" ? &c.y : k == "scale" ? &c.scale : k == "rotation" ? &c.rotation
+                    : k == "opacity" ? &c.opacity : k == "volume" ? &c.vol : nullptr;
+            if (!a) { err = "unknown keyframe property '" + k + "' (x,y,scale,rotation,opacity,volume)"; return false; }
+            keysFromJson(v, *a);
+        }
+    }
+    c.fit = j.get("fit", c.fit.c_str());
+    const Json& cr = j["crop"];
+    if (cr.isObj()) { c.cropL = cr.get("left", 0.0); c.cropT = cr.get("top", 0.0); c.cropR = cr.get("right", 0.0); c.cropB = cr.get("bottom", 0.0); }
+    c.brightness = j.get("brightness", c.brightness);
+    c.contrast = j.get("contrast", c.contrast);
+    c.saturation = j.get("saturation", c.saturation);
+    c.filter = j.get("filter", c.filter.c_str());
+    if (c.filter == "none") c.filter.clear();
+    if (j.has("transition")) effectFromJson(j["transition"], c.transition, 0.5);
+    if (j.has("anim_in")) effectFromJson(j["anim_in"], c.animIn, 0.4);
+    if (j.has("anim_out")) effectFromJson(j["anim_out"], c.animOut, 0.4);
+    c.text = j.get("text", c.text.c_str());
+    c.font = j.get("font", c.font.c_str());
+    c.align = j.get("align", c.align.c_str());
+    c.size = j.get("size", c.size);
+    c.strokeWidth = j.get("stroke_width", c.strokeWidth);
+    c.maxWidth = j.get("max_width", c.maxWidth);
+    c.bold = j.getBool("bold", c.bold);
+    c.italic = j.getBool("italic", c.italic);
+    c.shadow = j.getBool("shadow", c.shadow);
+    if (!colorField(j, "color", c.color, err) || !colorField(j, "bg", c.bg, err) ||
+        !colorField(j, "stroke", c.stroke, err) || !colorField(j, "fill", c.fill, err)) return false;
+    return true;
+}
+
+Json clipToJson(const Clip& c) {
+    Clip d;  // defaults
+    Json j = Json::object();
+    j["id"] = c.id;
+    j["type"] = clipTypeName(c.type);
+    if (!c.src.empty()) j["src"] = c.src;
+    if (c.type == ClipType::Text) j["text"] = c.text;
+    j["start"] = c.start;
+    j["duration"] = c.duration;
+    if (c.type == ClipType::Video || c.type == ClipType::Audio) {
+        j["in"] = c.in;
+        if (c.speed != 1) j["speed"] = c.speed;
+        if (c.volume != 1) j["volume"] = c.volume;
+        if (c.mute) j["mute"] = true;
+    }
+    if (c.fadeIn > 0) j["fade_in"] = c.fadeIn;
+    if (c.fadeOut > 0) j["fade_out"] = c.fadeOut;
+    if (isVisual(c.type)) {
+        auto put = [&](const char* k, const Anim& a, double def) { if (!a.animated() && std::fabs(a.base - def) > 1e-9) j[k] = a.base; };
+        put("x", c.x, 0.5); put("y", c.y, 0.5); put("scale", c.scale, 1); put("rotation", c.rotation, 0); put("opacity", c.opacity, 1);
+        if (c.fit != d.fit && c.type != ClipType::Text) j["fit"] = c.fit;
+        if (c.cropL || c.cropT || c.cropR || c.cropB) {
+            Json cr = Json::object(); cr["left"] = c.cropL; cr["top"] = c.cropT; cr["right"] = c.cropR; cr["bottom"] = c.cropB;
+            j["crop"] = cr;
+        }
+        if (c.brightness != 0) j["brightness"] = c.brightness;
+        if (c.contrast != 1) j["contrast"] = c.contrast;
+        if (c.saturation != 1) j["saturation"] = c.saturation;
+        if (!c.filter.empty()) j["filter"] = c.filter;
+        if (!c.transition.type.empty()) j["transition"] = effectToJson(c.transition, 0.5);
+        if (!c.animIn.type.empty()) j["anim_in"] = effectToJson(c.animIn, 0.4);
+        if (!c.animOut.type.empty()) j["anim_out"] = effectToJson(c.animOut, 0.4);
+    }
+    if (c.type == ClipType::Text) {
+        j["font"] = c.font; j["size"] = c.size; j["color"] = colorToHex(c.color);
+        if (!c.bold) j["bold"] = false;
+        if (c.italic) j["italic"] = true;
+        if (c.align != "center") j["align"] = c.align;
+        if (c.bg.a) j["bg"] = colorToHex(c.bg);
+        if (c.strokeWidth > 0) { j["stroke"] = colorToHex(c.stroke); j["stroke_width"] = c.strokeWidth; }
+        if (c.shadow) j["shadow"] = true;
+        if (c.maxWidth != d.maxWidth) j["max_width"] = c.maxWidth;
+    }
+    if (c.type == ClipType::Color) j["fill"] = colorToHex(c.fill);
+    Json kf = Json::object();
+    auto putk = [&](const char* k, const Anim& a) { if (a.animated()) kf[k] = keysToJson(a); };
+    putk("x", c.x); putk("y", c.y); putk("scale", c.scale); putk("rotation", c.rotation); putk("opacity", c.opacity); putk("volume", c.vol);
+    if (kf.size()) j["keyframes"] = kf;
+    if (!c.note.empty()) j["note"] = c.note;
+    return j;
+}
+
+Json Project::toJson() const {
+    Json j = Json::object();
+    j["format"] = "vedit-project";
+    j["version"] = 1;
+    Json s = Json::object();
+    s["width"] = settings.width; s["height"] = settings.height; s["fps"] = settings.fps;
+    s["background"] = colorToHex(settings.background);
+    s["sample_rate"] = settings.sampleRate;
+    j["settings"] = s;
+    Json tr = Json::array();
+    for (auto& t : tracks) {
+        Json tj = Json::object();
+        tj["id"] = t.id;
+        tj["kind"] = t.audio ? "audio" : "video";
+        if (t.muted) tj["muted"] = true;
+        if (t.hidden) tj["hidden"] = true;
+        Json cl = Json::array();
+        for (auto& c : t.clips) cl.push(clipToJson(c));
+        tj["clips"] = cl;
+        tr.push(tj);
+    }
+    j["tracks"] = tr;
+    if (!media.empty()) {
+        Json m = Json::array();
+        for (auto& s : media) m.push(s);
+        j["media"] = m;
+    }
+    return j;
+}
+
+bool Project::fromJson(const Json& j, std::string& err) {
+    if (!j.isObj()) { err = "project root must be an object"; return false; }
+    Settings st;
+    const Json& s = j["settings"];
+    st.width = (int)s.get("width", 1920.0); st.height = (int)s.get("height", 1080.0);
+    st.fps = s.get("fps", 30.0); st.sampleRate = (int)s.get("sample_rate", 48000.0);
+    if (s.has("background") && !parseColor(s["background"].str(), st.background)) { err = "bad settings.background"; return false; }
+    if (st.width < 16 || st.height < 16 || st.width > 8192 || st.height > 8192) { err = "settings.width/height out of range"; return false; }
+    if (st.fps < 1 || st.fps > 240) { err = "settings.fps out of range"; return false; }
+    st.width &= ~1; st.height &= ~1;
+    std::vector<Track> tr;
+    std::set<std::string> ids;
+    int autoId = 1;
+    for (auto& tj : j["tracks"].items()) {
+        Track t;
+        t.id = tj.get("id", "");
+        std::string kind = tj.get("kind", tj.get("type", "video").c_str());
+        t.audio = kind == "audio";
+        t.muted = tj.getBool("muted", false);
+        t.hidden = tj.getBool("hidden", false);
+        for (auto& cj : tj["clips"].items()) {
+            Clip c;
+            if (!clipFromJson(cj, c, err)) { err = "track '" + t.id + "': " + err; return false; }
+            if (c.id.empty() || ids.count(c.id)) {
+                while (ids.count("c" + std::to_string(autoId))) autoId++;
+                c.id = "c" + std::to_string(autoId);
+            }
+            ids.insert(c.id);
+            if (t.audio && c.type != ClipType::Audio && c.type != ClipType::Video) { err = "clip '" + c.id + "': only audio/video clips allowed on audio track"; return false; }
+            if (!t.audio && c.type == ClipType::Audio) { err = "clip '" + c.id + "': audio clip on a video track (use a track with kind=audio)"; return false; }
+            t.clips.push_back(std::move(c));
+        }
+        tr.push_back(std::move(t));
+    }
+    // fill missing track ids
+    int vn = 1, an = 1;
+    std::set<std::string> tids;
+    for (auto& t : tr) if (!t.id.empty()) tids.insert(t.id);
+    for (auto& t : tr) if (t.id.empty()) {
+        std::string id;
+        do id = t.audio ? "A" + std::to_string(an++) : "V" + std::to_string(vn++); while (tids.count(id));
+        t.id = id; tids.insert(id);
+    }
+    settings = st;
+    tracks = std::move(tr);
+    media.clear();
+    for (auto& m : j["media"].items()) if (m.isStr()) media.push_back(m.str());
+    sortClips();
+    return true;
+}
+
+bool Project::load(const std::string& p, std::string& err) {
+    std::string text;
+    if (!readFile(p, text)) { err = "cannot read " + p; return false; }
+    Json j;
+    if (!Json::parse(text, j, &err)) { err = "JSON error: " + err; return false; }
+    path = absPath(p); dir = dirOf(path);
+    return fromJson(j, err);
+}
+bool Project::save(const std::string& p) {
+    if (!p.empty()) { path = absPath(p); dir = dirOf(path); }
+    if (path.empty()) return false;
+    return writeFileAtomic(path, toJson().dump(2) + "\n");
+}
+
+double Project::duration() const {
+    double d = 0;
+    for (auto& t : tracks) for (auto& c : t.clips) d = std::max(d, c.end());
+    return d;
+}
+Clip* Project::findClip(const std::string& id, int* ti) {
+    for (size_t i = 0; i < tracks.size(); i++)
+        for (auto& c : tracks[i].clips) if (c.id == id) { if (ti) *ti = (int)i; return &c; }
+    return nullptr;
+}
+const Clip* Project::findClip(const std::string& id, int* ti) const { return const_cast<Project*>(this)->findClip(id, ti); }
+Track* Project::findTrack(const std::string& id) {
+    for (auto& t : tracks) if (t.id == id) return &t;
+    return nullptr;
+}
+std::string Project::newClipId() const {
+    for (int n = 1;; n++) { std::string id = "c" + std::to_string(n); if (!findClip(id)) return id; }
+}
+std::string Project::newTrackId(bool audio) const {
+    for (int n = 1;; n++) {
+        std::string id = (audio ? "A" : "V") + std::to_string(n);
+        bool used = false;
+        for (auto& t : tracks) if (t.id == id) used = true;
+        if (!used) return id;
+    }
+}
+void Project::addToBin(const std::string& src) {
+    if (src.empty()) return;
+    for (auto& m : media) if (m == src) return;
+    media.push_back(src);
+}
+void Project::sortClips() {
+    for (auto& t : tracks) std::stable_sort(t.clips.begin(), t.clips.end(), [](const Clip& a, const Clip& b) { return a.start < b.start; });
+}
+
+// ---------------- timeline resolution ----------------
+double Layer::env(EnvKind k, double local) const {
+    bool mul = k == EnvKind::Opacity || k == EnvKind::Scale || k == EnvKind::Volume || k == EnvKind::Reveal;
+    double r = mul ? 1 : 0;
+    if (k == EnvKind::WipeL || k == EnvKind::WipeU) r = 0;
+    if (k == EnvKind::WipeR || k == EnvKind::WipeD) r = 1;
+    for (auto& e : envs) {
+        if (e.kind != k) continue;
+        double v;
+        if (local <= e.t0) v = e.v0;
+        else if (local >= e.t1) v = e.v1;
+        else v = e.v0 + (e.v1 - e.v0) * applyEase(e.e, (local - e.t0) / (e.t1 - e.t0));
+        if (mul) r *= v;
+        else if (k == EnvKind::DX || k == EnvKind::DY) r += v;
+        else if (k == EnvKind::WipeL || k == EnvKind::WipeU) r = std::max(r, v);
+        else r = std::min(r, v);
+    }
+    return r;
+}
+
+static void addAnimPreset(Layer& L, const Effect& fx, bool in, double dur) {
+    if (fx.type.empty()) return;
+    double d = std::min(fx.dur, dur);
+    if (d <= 0) return;
+    double a = in ? 0 : dur - d, b = in ? d : dur;
+    auto env = [&](EnvKind k, double from, double to, Ease e = Ease::Out) {
+        if (in) L.envs.push_back({k, a, b, from, to, e});
+        else L.envs.push_back({k, a, b, to, from, e == Ease::Out ? Ease::In : e});
+    };
+    const std::string& t = fx.type;
+    bool fade = true;
+    if (t == "fade") {}
+    else if (t == "zoom_in") env(EnvKind::Scale, 0.6, 1);
+    else if (t == "zoom_out") env(EnvKind::Scale, 1.5, 1);
+    else if (t == "pop") { env(EnvKind::Scale, 0.3, 1, Ease::Out); }
+    else if (t == "slide_up") env(EnvKind::DY, 0.08, 0);
+    else if (t == "slide_down") env(EnvKind::DY, -0.08, 0);
+    else if (t == "slide_left") env(EnvKind::DX, 0.08, 0);
+    else if (t == "slide_right") env(EnvKind::DX, -0.08, 0);
+    else if (t == "typewriter") { env(EnvKind::Reveal, 0, 1, Ease::Linear); fade = false; }
+    else if (t == "wipe") { if (in) L.envs.push_back({EnvKind::WipeR, a, b, 0, 1, Ease::InOut}); else L.envs.push_back({EnvKind::WipeL, a, b, 0, 1, Ease::InOut}); fade = false; }
+    if (fade) env(EnvKind::Opacity, 0, 1, Ease::Linear);
+}
+
+Timeline Timeline::build(const Project& p) {
+    Timeline tl;
+    int order = 0;
+    for (size_t ti = 0; ti < p.tracks.size(); ti++) {
+        const Track& tr = p.tracks[ti];
+        std::vector<Layer> layers;
+        for (size_t ci = 0; ci < tr.clips.size(); ci++) {
+            const Clip& c = tr.clips[ci];
+            if (c.duration <= 0) continue;
+            Layer L; L.clip = &c; L.track = (int)ti; L.order = order++;
+            L.start = c.start; L.end = c.end();
+            if (c.fadeIn > 0) L.envs.push_back({EnvKind::Opacity, 0, c.fadeIn, 0, 1, Ease::Linear});
+            if (c.fadeOut > 0) L.envs.push_back({EnvKind::Opacity, c.duration - c.fadeOut, c.duration, 1, 0, Ease::Linear});
+            if (c.fadeIn > 0) L.envs.push_back({EnvKind::Volume, 0, c.fadeIn, 0, 1, Ease::Linear});
+            if (c.fadeOut > 0) L.envs.push_back({EnvKind::Volume, c.duration - c.fadeOut, c.duration, 1, 0, Ease::Linear});
+            addAnimPreset(L, c.animIn, true, c.duration);
+            addAnimPreset(L, c.animOut, false, c.duration);
+            layers.push_back(std::move(L));
+        }
+        // transitions: clip B with transition joins the previous clip A on the same track
+        for (size_t i = 1; i < layers.size(); i++) {
+            Layer& B = layers[i]; Layer& A = layers[i - 1];
+            const Clip& bc = *B.clip; const Clip& ac = *A.clip;
+            if (bc.transition.type.empty()) continue;
+            if (bc.start - ac.end() > 0.05) continue;  // not adjacent
+            double D = std::clamp(bc.transition.dur, 0.05, std::min(bc.duration, 10.0));
+            const std::string& t = bc.transition.type;
+            double aEnd = ac.duration;  // A local time of the cut
+            if (t == "fade_black" || t == "dip" || t == "fade_white") {
+                double h = D / 2;
+                A.envs.push_back({EnvKind::Opacity, aEnd - h, aEnd, 1, 0, Ease::InOut});
+                B.envs.push_back({EnvKind::Opacity, 0, h, 0, 1, Ease::InOut});
+                A.envs.push_back({EnvKind::Volume, aEnd - h, aEnd, 1, 0, Ease::Linear});
+                B.envs.push_back({EnvKind::Volume, 0, h, 0, 1, Ease::Linear});
+                continue;
+            }
+            // overlapping transitions: extend A's tail under B
+            double overlap = std::max(0.0, ac.end() - bc.start);
+            double ext = std::max(0.0, D - overlap);
+            A.end = std::max(A.end, bc.start + D);
+            (void)ext;
+            double a0 = bc.start - ac.start, a1 = a0 + D;  // A-local window of the transition
+            A.envs.push_back({EnvKind::Volume, a0, a1, 1, 0, Ease::Linear});
+            B.envs.push_back({EnvKind::Volume, 0, D, 0, 1, Ease::Linear});
+            if (t == "crossfade" || t == "dissolve" || t == "fade") {
+                B.envs.push_back({EnvKind::Opacity, 0, D, 0, 1, Ease::InOut});
+            } else if (t == "slide_left" || t == "push_left") {
+                B.envs.push_back({EnvKind::DX, 0, D, 1, 0, Ease::InOut});
+                A.envs.push_back({EnvKind::DX, a0, a1, 0, -1, Ease::InOut});
+            } else if (t == "slide_right" || t == "push_right") {
+                B.envs.push_back({EnvKind::DX, 0, D, -1, 0, Ease::InOut});
+                A.envs.push_back({EnvKind::DX, a0, a1, 0, 1, Ease::InOut});
+            } else if (t == "slide_up" || t == "push_up") {
+                B.envs.push_back({EnvKind::DY, 0, D, 1, 0, Ease::InOut});
+                A.envs.push_back({EnvKind::DY, a0, a1, 0, -1, Ease::InOut});
+            } else if (t == "slide_down" || t == "push_down") {
+                B.envs.push_back({EnvKind::DY, 0, D, -1, 0, Ease::InOut});
+                A.envs.push_back({EnvKind::DY, a0, a1, 0, 1, Ease::InOut});
+            } else if (t == "wipe_left") {    // revealed from right edge towards left
+                B.envs.push_back({EnvKind::WipeL, 0, D, 1, 0, Ease::InOut});
+            } else if (t == "wipe_right") {
+                B.envs.push_back({EnvKind::WipeR, 0, D, 0, 1, Ease::InOut});
+            } else if (t == "wipe_up") {
+                B.envs.push_back({EnvKind::WipeU, 0, D, 1, 0, Ease::InOut});
+            } else if (t == "wipe_down") {
+                B.envs.push_back({EnvKind::WipeD, 0, D, 0, 1, Ease::InOut});
+            } else if (t == "zoom" || t == "zoom_in") {
+                B.envs.push_back({EnvKind::Opacity, 0, D, 0, 1, Ease::InOut});
+                B.envs.push_back({EnvKind::Scale, 0, D, 1.3, 1, Ease::Out});
+                A.envs.push_back({EnvKind::Scale, a0, a1, 1, 1.3, Ease::In});
+            } else {
+                B.envs.push_back({EnvKind::Opacity, 0, D, 0, 1, Ease::InOut});
+            }
+        }
+        for (auto& L : layers) {
+            tl.duration = std::max(tl.duration, L.clip->end());
+            if (!tr.hidden && isVisual(L.clip->type) && !tr.audio) tl.visual.push_back(L);
+            if (!tr.muted && L.clip->hasAudio()) tl.audio.push_back(L);
+        }
+    }
+    return tl;
+}
+
+LayerState Timeline::eval(const Layer& L, double t) {
+    const Clip& c = *L.clip;
+    double lt = t - c.start;
+    LayerState s;
+    double ct = std::min(lt, c.duration);  // keyframes hold after clip end (tail)
+    s.x = c.x.at(ct) + L.env(EnvKind::DX, lt);
+    s.y = c.y.at(ct) + L.env(EnvKind::DY, lt);
+    s.scale = c.scale.at(ct) * L.env(EnvKind::Scale, lt);
+    s.rotation = c.rotation.at(ct);
+    s.opacity = std::clamp(c.opacity.at(ct) * L.env(EnvKind::Opacity, lt), 0.0, 1.0);
+    s.volume = std::max(0.0, (c.vol.animated() ? c.vol.at(ct) : c.volume) * L.env(EnvKind::Volume, lt));
+    s.wipeL = L.env(EnvKind::WipeL, lt); s.wipeR = L.env(EnvKind::WipeR, lt);
+    s.wipeT = L.env(EnvKind::WipeU, lt); s.wipeB = L.env(EnvKind::WipeD, lt);
+    s.reveal = std::clamp(L.env(EnvKind::Reveal, lt), 0.0, 1.0);
+    s.srcTime = c.in + lt * c.speed;
+    return s;
+}
+
+std::vector<std::string> validateProject(const Project& p) {
+    std::vector<std::string> w;
+    for (auto& t : p.tracks) {
+        for (size_t i = 0; i < t.clips.size(); i++) {
+            const Clip& c = t.clips[i];
+            std::string tag = "clip '" + c.id + "' (track " + t.id + "): ";
+            if (c.duration <= 0) w.push_back(tag + "duration must be > 0");
+            if (c.start < 0) w.push_back(tag + "negative start");
+            if (i > 0 && c.start < t.clips[i - 1].end() - 1e-3)
+                w.push_back(tag + "overlaps previous clip '" + t.clips[i - 1].id + "' (ends " + fmtNum(t.clips[i - 1].end()) + ")");
+            if (c.type == ClipType::Video || c.type == ClipType::Audio || c.type == ClipType::Image) {
+                std::string mp = p.mediaPath(c);
+                if (c.src.empty()) w.push_back(tag + "missing src");
+                else if (!fileExists(mp)) w.push_back(tag + "media not found: " + mp);
+                else if (c.type != ClipType::Image) {
+                    MediaInfo mi = probeMedia(mp);
+                    if (!mi.ok) w.push_back(tag + "cannot decode media: " + mi.error);
+                    else {
+                        double need = c.in + c.duration * c.speed;
+                        if (need > mi.duration + 0.1)
+                            w.push_back(tag + "needs source up to " + fmtNum(need) + "s but media is " + fmtNum(mi.duration) + "s long (last frame will hold)");
+                        if (c.type == ClipType::Video && !mi.hasVideo) w.push_back(tag + "media has no video stream");
+                    }
+                }
+            }
+            if (c.type == ClipType::Text && c.text.empty()) w.push_back(tag + "empty text");
+        }
+    }
+    return w;
+}
+
+}  // namespace ve
