@@ -14,10 +14,14 @@ public:
     // Mix n stereo frames starting at timeline time t into out (interleaved float).
     void mix(const Project& p, const Timeline& tl, double t, float* out, int n, int rate);
     void trimIdle(double idleSeconds);
-    void clear() { decs.clear(); }
+    void clear() { decs.clear(); stretch.clear(); }
 private:
     std::map<std::string, std::unique_ptr<AudioDecoder>> decs;
     std::vector<float> tmp;
+    // pitch-preserving time stretch state per clip (WSOLA)
+    struct Stretch { double inPos = 0, expectT = -1; std::vector<float> tail, fifo, cand; };
+    std::map<std::string, Stretch> stretch;
+    void stretchRead(AudioDecoder& d, Stretch& st, const Layer& L, double ts, float* out, int n, int rate);
 };
 
 class WavWriter {

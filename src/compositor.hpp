@@ -35,11 +35,16 @@ public:
     size_t openSources() const { return sources.size(); }
     struct Box { double cx, cy, w, h, rot; };
     std::map<std::string, Box> boxes;
-    int decoderThreads = 0;  // per-video decoder threads (preview uses few to save RAM)  // last render: clip id -> on-screen box (output px)
+    int decoderThreads = 0;  // per-video decoder threads (preview uses few to save RAM)
+    bool transparent = false; // render with a transparent background (alpha export)
 private:
     struct Source;
     Source* getSource(const Project& p, const Clip& c);
     const Frame* textBitmap(const Project& p, const Clip& c, double k, double reveal, int* nw, int* nh);
+    const Frame* shapeBitmap(const Clip& c, double k, int* nw, int* nh);
+    const Frame* sourceFrame(Source* src, const Clip& c, double srcTime);
+    void applyEffect(const Clip& c, double lt, double strength, Frame& out);
+    std::vector<uint32_t> fxTmp;
     std::map<std::string, std::unique_ptr<Source>> sources;
     struct TextEntry { std::string key; Frame f; double lastUse; };
     std::map<std::string, TextEntry> texts;  // per clip id

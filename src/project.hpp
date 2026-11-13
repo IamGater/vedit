@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <array>
+#include <cmath>
 
 namespace ve {
 
@@ -21,7 +23,7 @@ struct Anim {
     bool animated() const { return !keys.empty(); }
 };
 
-enum class ClipType { Video, Image, Audio, Text, Color };
+enum class ClipType { Video, Image, Audio, Text, Color, Effect, Shape };
 const char* clipTypeName(ClipType t);
 bool isVisual(ClipType t);
 ClipType guessTypeFromPath(const std::string& path);
@@ -73,8 +75,41 @@ struct Clip {
     std::string camTrack;
     double camZoom = 2.0, camSmooth = 0.3;
     bool camInside = true;
+    // ---- basic editing extras ----
+    bool flipH = false, flipV = false;
+    bool freeze = false;     // show the frame at `in` for the whole duration (no audio)
+    bool reverse = false;    // play the source range backwards
+    bool keepPitch = true;   // speed changes keep the voice pitch
+    Anim speedCurve{1};      // keyframes "speed": variable speed (ramps); overrides `speed` when animated
+    std::string group;       // clips with the same group move/select together
+    // ---- picture ----
+    std::string bgFill;      // "" | "blur" | "color": fill the canvas behind this clip
+    double bgBlur = 0.6;
+    RGBA bgColor{0, 0, 0, 255};
+    std::string blend = "normal";  // normal multiply screen overlay add lighten darken soft_light difference
+    bool chroma = false;
+    RGBA chromaColor{0, 255, 0, 255};
+    double chromaSim = 0.25, chromaSmooth = 0.08, chromaSpill = 0.6;
+    std::string maskType;    // "" | rect | circle | line | band
+    double maskX = 0.5, maskY = 0.5, maskW = 0.6, maskH = 0.6, maskRot = 0, maskFeather = 0.03, maskRound = 0;
+    bool maskInvert = false;
+    double temperature = 0, tint = 0, hue = 0, highlights = 0, shadows = 0, vignette = 0, sharpen = 0;
+    std::vector<std::pair<double, double>> curve;  // master tone curve points (0..1)
+    std::string lut; double lutMix = 1;            // .cube 3D LUT
+    double stabStrength = 0;                       // 0 = off
+    std::vector<std::array<float, 3>> stabData;    // [source t, x, y] cumulative camera motion (normalised)
+    // ---- effect clip (adjustment layer: processes everything below it) ----
+    std::string effect;      // shake zoom_pulse blur glitch rgb_split flash vhs pixelate letterbox invert grain vignette mirror
+    double fxIntensity = 0.5, fxSpeed = 1;
+    // ---- shape clip ----
+    std::string shape;       // rect circle ring triangle star heart arrow line check cross bubble
+    double shapeW = 300, shapeH = 300;
 
     double end() const { return start + duration; }
+    // source time at local timeline time lt (handles speed curves, reverse and freeze)
+    double sourceAt(double lt) const;
+    double sourceSpan() const { return std::fabs(sourceAt(duration) - sourceAt(0)); }
+    double speedAt(double lt) const { return speedCurve.animated() ? std::max(0.01, speedCurve.at(lt)) : speed; }
     bool hasAudio() const { return (type == ClipType::Video || type == ClipType::Audio) && !mute; }
 };
 
@@ -92,8 +127,11 @@ struct Settings {
     int sampleRate = 48000;
 };
 
+struct Marker { double t = 0; std::string label; RGBA color{255, 204, 0, 255}; };
+
 struct Project {
     Settings settings;
+    std::vector<Marker> markers;
     std::vector<Track> tracks;  // visual tracks: later tracks are drawn on top
     std::vector<std::string> media;  // media bin (imported files, as written in clips)
     std::vector<ObjTrack> objTracks; // tracked objects
@@ -137,6 +175,8 @@ struct Layer {
     const Layer* followSrc = nullptr;      // layer showing that object
     const ObjTrack* cam = nullptr;         // camera-follow track
     std::shared_ptr<std::vector<TrackPoint>> camPath;  // smoothed path for the camera
+    std::shared_ptr<std::vector<std::array<float, 3>>> stabCorr;  // [t, dx, dy] stabilisation correction (normalised)
+    double stabZoom = 1;
     double env(EnvKind k, double local) const;
 };
 

@@ -3,6 +3,7 @@
 #include <mmsystem.h>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace ve {
 
@@ -24,11 +25,32 @@ void AudioMixer::mix(const Project& p, const Timeline& tl, double t, float* out,
             MediaInfo mi = probeMedia(path);
             if (!mi.ok || !mi.hasAudio || !d->open(path)) { d->lastUse = nowSec(); continue; }
         }
+        if (c.freeze) continue;  // freeze frames are silent
         int cnt = i1 - i0;
         tmp.resize((size_t)cnt * 2);
         double ts = t + (double)i0 / rate;
-        LayerState s0 = Timeline::eval(L, ts);
-        d->read(s0.srcTime, c.speed / rate, tmp.data(), cnt);
+        double lt0 = ts - c.start;
+        double sp = c.speedAt(std::clamp(lt0, 0.0, c.duration));
+        bool variable = c.speedCurve.animated();
+        if (c.keepPitch && !c.reverse && (variable || std::fabs(sp - 1) > 0.02)) {
+            stretchRead(*d, stretch[key], L, ts, tmp.data(), cnt, rate);
+        } else if (!c.reverse && !variable) {
+            d->read(Timeline::eval(L, ts).srcTime, sp / rate, tmp.data(), cnt);
+        } else {
+            // variable speed and/or reverse without pitch correction: piecewise in blocks of 256
+            const int BLK = 256;
+            std::vector<float> blk(BLK * 2);
+            for (int b = 0; b < cnt; b += BLK) {
+                int m = std::min(BLK, cnt - b);
+                double sA = Timeline::eval(L, ts + (double)b / rate).srcTime, sB = Timeline::eval(L, ts + (double)(b + m) / rate).srcTime;
+                double step = (sB - sA) / m;
+                if (step >= 0) d->read(sA, step, tmp.data() + 2 * b, m);
+                else {
+                    d->read(sB, -step, blk.data(), m);  // read forwards, then reverse the block
+                    for (int i = 0; i < m; i++) { tmp[2 * (b + i)] = blk[2 * (m - 1 - i)]; tmp[2 * (b + i) + 1] = blk[2 * (m - 1 - i) + 1]; }
+                }
+            }
+        }
         // gain in blocks of 128 samples with linear ramps
         const int BL = 128;
         for (int b = 0; b < cnt; b += BL) {
@@ -47,6 +69,56 @@ void AudioMixer::mix(const Project& p, const Timeline& tl, double t, float* out,
         if (v > 0.95f || v < -0.95f) v = std::tanh(v);
         out[i] = v;
     }
+}
+
+// WSOLA time stretch: grains of Hs+O samples taken every Ha = Hs*speed input samples, aligned by
+// cross-correlation (+-W) with the previous grain's natural continuation, cross-faded over O samples.
+// Keeps the pitch while the playback speed changes (including speed ramps).
+void AudioMixer::stretchRead(AudioDecoder& d, Stretch& st, const Layer& L, double ts, float* out, int n, int rate) {
+    const int O = 512, Hs = 1024, Wd = 256, G = Hs + O, R = G + 2 * Wd;
+    const Clip& c = *L.clip;
+    if (st.expectT < 0 || std::fabs(ts - st.expectT) > 2.0 / rate) {  // seek / first call: reset
+        st.inPos = Timeline::eval(L, ts).srcTime;
+        st.fifo.clear(); st.tail.clear();
+    }
+    double outT = ts + (double)(st.fifo.size() / 2) / rate;  // timeline time of the next grain's first output sample
+    st.cand.resize((size_t)R * 2);
+    while ((int)(st.fifo.size() / 2) < n) {
+        d.read(st.inPos - (double)Wd / rate, 1.0 / rate, st.cand.data(), R);
+        int best = 0;
+        if (!st.tail.empty()) {  // best alignment with the previous grain's continuation
+            double bestScore = -1e30;
+            for (int dlt = -Wd; dlt <= Wd; dlt += 2) {
+                double s = 0, e1 = 1e-9;
+                const float* cp = st.cand.data() + 2 * (Wd + dlt);
+                for (int i = 0; i < O; i += 4) {
+                    float m1 = cp[2 * i] + cp[2 * i + 1], m2 = st.tail[2 * i] + st.tail[2 * i + 1];
+                    s += m1 * m2; e1 += m1 * m1;
+                }
+                double score = s / std::sqrt(e1);
+                if (score > bestScore) { bestScore = score; best = dlt; }
+            }
+        }
+        const float* g = st.cand.data() + 2 * (Wd + best);
+        size_t o = st.fifo.size();
+        st.fifo.resize(o + 2 * Hs);
+        for (int i = 0; i < Hs; i++) {
+            float l = g[2 * i], r = g[2 * i + 1];
+            if (!st.tail.empty() && i < O) {
+                float w = (i + 0.5f) / O;
+                l = st.tail[2 * i] * (1 - w) + l * w; r = st.tail[2 * i + 1] * (1 - w) + r * w;
+            }
+            st.fifo[o + 2 * i] = l; st.fifo[o + 2 * i + 1] = r;
+        }
+        st.tail.assign(g + 2 * Hs, g + 2 * (Hs + O));
+        double lt = outT - c.start;
+        double sp = c.speedAt(std::clamp(lt, 0.0, c.duration));
+        st.inPos += Hs * sp / rate;
+        outT += (double)Hs / rate;
+    }
+    memcpy(out, st.fifo.data(), sizeof(float) * 2 * n);
+    st.fifo.erase(st.fifo.begin(), st.fifo.begin() + 2 * n);
+    st.expectT = ts + (double)n / rate;
 }
 
 void AudioMixer::trimIdle(double idle) {

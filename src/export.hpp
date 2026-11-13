@@ -31,6 +31,12 @@ bool move(Project& p, const std::string& id, double start, const std::string& tr
 bool rippleCut(Project& p, double from, double to, std::string& err);        // remove range on all tracks
 bool patch(Project& p, const std::string& id, const Json& fields, std::string& err);  // merge JSON fields into a clip
 bool closeGaps(Project& p, const std::string& trackId, std::string& err);
+// Insert a freeze frame of `dur` seconds at timeline time t inside a video clip (later clips on the track shift right).
+bool freezeFrame(Project& p, const std::string& id, double t, double dur, std::string* newId, std::string& err);
+// Move a video clip's sound to its own audio clip (the video clip is muted).
+bool detachAudio(Project& p, const std::string& id, std::string* newId, std::string& err);
+// Speed-ramp presets: montage, hero, bullet, jump, flash_in, flash_out (keyframes over the clip).
+bool speedPreset(Project& p, const std::string& id, const std::string& preset, std::string& err);
 // Batch: array of {"op": ..., ...}. All-or-nothing. log receives one line per op.
 bool apply(Project& p, const Json& opsArray, std::vector<std::string>& log, std::string& err);
 }

@@ -42,7 +42,27 @@ double Anim::at(double t) const {
 }
 
 const char* clipTypeName(ClipType t) {
-    switch (t) { case ClipType::Image: return "image"; case ClipType::Audio: return "audio"; case ClipType::Text: return "text"; case ClipType::Color: return "color"; default: return "video"; }
+    switch (t) {
+        case ClipType::Image: return "image"; case ClipType::Audio: return "audio"; case ClipType::Text: return "text";
+        case ClipType::Color: return "color"; case ClipType::Effect: return "effect"; case ClipType::Shape: return "shape"; default: return "video";
+    }
+}
+
+double Clip::sourceAt(double lt) const {
+    if (freeze) return in;
+    lt = std::max(0.0, lt);
+    double over = 0;  // beyond the clip end (transition tails) keep playing forward at the last speed
+    if (lt > duration) { over = lt - duration; lt = duration; }
+    auto integral = [&](double a) -> double {
+        if (!speedCurve.animated()) return a * speed;
+        // integrate the (piecewise eased) speed curve numerically; keys are few
+        const int N = 64;
+        double s = 0, h = a / N;
+        for (int i = 0; i < N; i++) s += std::max(0.01, speedCurve.at((i + 0.5) * h)) * h;
+        return s;
+    };
+    if (!reverse) return in + integral(lt) + over * (speedCurve.animated() ? std::max(0.01, speedCurve.at(duration)) : speed);
+    return std::max(in, in + integral(duration) - integral(lt) - 1e-4 - over * speed);
 }
 bool isVisual(ClipType t) { return t != ClipType::Audio; }
 ClipType guessTypeFromPath(const std::string& path) {
@@ -111,8 +131,12 @@ bool clipFromJson(const Json& j, Clip& c, std::string& err) {
         if (t == "video") c.type = ClipType::Video; else if (t == "image") c.type = ClipType::Image;
         else if (t == "audio") c.type = ClipType::Audio; else if (t == "text") c.type = ClipType::Text;
         else if (t == "color") c.type = ClipType::Color;
+        else if (t == "effect") c.type = ClipType::Effect;
+        else if (t == "shape") c.type = ClipType::Shape;
         else { err = "unknown clip type '" + t + "'"; return false; }
     } else if (j.has("text")) c.type = ClipType::Text;
+    else if (j.has("effect") && !j.has("src")) c.type = ClipType::Effect;
+    else if (j.has("shape") && !j.has("src")) c.type = ClipType::Shape;
     else if (j.has("fill") && !j.has("src")) c.type = ClipType::Color;
     else if (!c.src.empty()) c.type = guessTypeFromPath(c.src);
     c.start = j.get("start", c.start);
@@ -132,8 +156,8 @@ bool clipFromJson(const Json& j, Clip& c, std::string& err) {
     if (kf.isObj()) {
         for (auto& [k, v] : kf.members()) {
             Anim* a = k == "x" ? &c.x : k == "y" ? &c.y : k == "scale" ? &c.scale : k == "rotation" ? &c.rotation
-                    : k == "opacity" ? &c.opacity : k == "volume" ? &c.vol : nullptr;
-            if (!a) { err = "unknown keyframe property '" + k + "' (x,y,scale,rotation,opacity,volume)"; return false; }
+                    : k == "opacity" ? &c.opacity : k == "volume" ? &c.vol : k == "speed" ? &c.speedCurve : nullptr;
+            if (!a) { err = "unknown keyframe property '" + k + "' (x,y,scale,rotation,opacity,volume,speed)"; return false; }
             keysFromJson(v, *a);
         }
     }
@@ -148,6 +172,57 @@ bool clipFromJson(const Json& j, Clip& c, std::string& err) {
     if (j.has("transition")) effectFromJson(j["transition"], c.transition, 0.5);
     if (j.has("anim_in")) effectFromJson(j["anim_in"], c.animIn, 0.4);
     if (j.has("anim_out")) effectFromJson(j["anim_out"], c.animOut, 0.4);
+    c.flipH = j.getBool("flip_h", c.flipH); c.flipV = j.getBool("flip_v", c.flipV);
+    c.freeze = j.getBool("freeze", c.freeze); c.reverse = j.getBool("reverse", c.reverse);
+    c.keepPitch = j.getBool("keep_pitch", c.keepPitch);
+    c.group = j.get("group", c.group.c_str());
+    c.bgFill = j.get("background_fill", c.bgFill.c_str());
+    c.bgBlur = j.get("background_blur", c.bgBlur);
+    if (!colorField(j, "background_color", c.bgColor, err)) return false;
+    c.blend = j.get("blend", c.blend.c_str());
+    if (j.has("chroma")) {
+        const Json& k = j["chroma"];
+        c.chroma = !k.isNull() && !(k.isBool() && !k.boolean());
+        if (k.isObj()) {
+            if (!colorField(k, "color", c.chromaColor, err)) return false;
+            c.chromaSim = k.get("similarity", c.chromaSim); c.chromaSmooth = k.get("smoothness", c.chromaSmooth); c.chromaSpill = k.get("spill", c.chromaSpill);
+        }
+    }
+    if (j.has("mask")) {
+        const Json& m = j["mask"];
+        if (m.isNull() || (m.isStr() && (m.str().empty() || m.str() == "none"))) c.maskType.clear();
+        else if (m.isStr()) c.maskType = m.str();
+        else {
+            c.maskType = m.get("type", c.maskType.c_str());
+            c.maskX = m.get("x", c.maskX); c.maskY = m.get("y", c.maskY); c.maskW = m.get("w", c.maskW); c.maskH = m.get("h", c.maskH);
+            c.maskRot = m.get("rotation", c.maskRot); c.maskFeather = m.get("feather", c.maskFeather); c.maskRound = m.get("round", c.maskRound);
+            c.maskInvert = m.getBool("invert", c.maskInvert);
+        }
+    }
+    c.temperature = j.get("temperature", c.temperature); c.tint = j.get("tint", c.tint); c.hue = j.get("hue", c.hue);
+    c.highlights = j.get("highlights", c.highlights); c.shadows = j.get("shadows", c.shadows);
+    c.vignette = j.get("vignette", c.vignette); c.sharpen = j.get("sharpen", c.sharpen);
+    if (j.has("curve")) {
+        c.curve.clear();
+        for (auto& pt : j["curve"].items()) if (pt.isArr()) c.curve.push_back({pt[(size_t)0].num(), pt[(size_t)1].num()});
+        std::sort(c.curve.begin(), c.curve.end());
+    }
+    c.lut = j.get("lut", c.lut.c_str()); c.lutMix = j.get("lut_mix", c.lutMix);
+    if (j.has("stabilize")) {
+        const Json& s = j["stabilize"];
+        if (s.isNum()) c.stabStrength = s.num();
+        else if (s.isObj()) {
+            c.stabStrength = s.get("strength", c.stabStrength);
+            if (s["data"].isArr()) {
+                c.stabData.clear();
+                for (auto& d : s["data"].items()) c.stabData.push_back({(float)d[(size_t)0].num(), (float)d[(size_t)1].num(), (float)d[(size_t)2].num()});
+            }
+        } else if (s.isNull()) { c.stabStrength = 0; c.stabData.clear(); }
+    }
+    c.effect = j.get("effect", c.effect.c_str());
+    c.fxIntensity = j.get("intensity", c.fxIntensity); c.fxSpeed = j.get("fx_speed", c.fxSpeed);
+    c.shape = j.get("shape", c.shape.c_str());
+    c.shapeW = j.get("width", c.shapeW); c.shapeH = j.get("height", c.shapeH);
     if (j.has("follow")) {
         const Json& f = j["follow"];
         if (f.isNull() || (f.isStr() && f.str().empty())) c.followTrack.clear();
@@ -228,8 +303,43 @@ Json clipToJson(const Clip& c) {
     if (c.type == ClipType::Color) j["fill"] = colorToHex(c.fill);
     Json kf = Json::object();
     auto putk = [&](const char* k, const Anim& a) { if (a.animated()) kf[k] = keysToJson(a); };
-    putk("x", c.x); putk("y", c.y); putk("scale", c.scale); putk("rotation", c.rotation); putk("opacity", c.opacity); putk("volume", c.vol);
+    putk("x", c.x); putk("y", c.y); putk("scale", c.scale); putk("rotation", c.rotation); putk("opacity", c.opacity); putk("volume", c.vol); putk("speed", c.speedCurve);
     if (kf.size()) j["keyframes"] = kf;
+    if (c.flipH) j["flip_h"] = true;
+    if (c.flipV) j["flip_v"] = true;
+    if (c.freeze) j["freeze"] = true;
+    if (c.reverse) j["reverse"] = true;
+    if (!c.keepPitch) j["keep_pitch"] = false;
+    if (!c.group.empty()) j["group"] = c.group;
+    if (!c.bgFill.empty()) { j["background_fill"] = c.bgFill; if (c.bgFill == "blur") j["background_blur"] = c.bgBlur; else j["background_color"] = colorToHex(c.bgColor); }
+    if (c.blend != "normal" && !c.blend.empty()) j["blend"] = c.blend;
+    if (c.chroma) {
+        Json k = Json::object(); k["color"] = colorToHex(c.chromaColor); k["similarity"] = c.chromaSim; k["smoothness"] = c.chromaSmooth; k["spill"] = c.chromaSpill;
+        j["chroma"] = k;
+    }
+    if (!c.maskType.empty()) {
+        Json m = Json::object(); m["type"] = c.maskType; m["x"] = c.maskX; m["y"] = c.maskY; m["w"] = c.maskW; m["h"] = c.maskH;
+        if (c.maskRot) m["rotation"] = c.maskRot;
+        m["feather"] = c.maskFeather;
+        if (c.maskRound) m["round"] = c.maskRound;
+        if (c.maskInvert) m["invert"] = true;
+        j["mask"] = m;
+    }
+    auto putd = [&](const char* k, double v) { if (std::fabs(v) > 1e-9) j[k] = v; };
+    putd("temperature", c.temperature); putd("tint", c.tint); putd("hue", c.hue); putd("highlights", c.highlights);
+    putd("shadows", c.shadows); putd("vignette", c.vignette); putd("sharpen", c.sharpen);
+    if (!c.curve.empty()) { Json a = Json::array(); for (auto& pt : c.curve) { Json e = Json::array(); e.push(pt.first); e.push(pt.second); a.push(e); } j["curve"] = a; }
+    if (!c.lut.empty()) { j["lut"] = c.lut; if (c.lutMix != 1) j["lut_mix"] = c.lutMix; }
+    if (c.stabStrength > 0 || !c.stabData.empty()) {
+        Json s = Json::object(); s["strength"] = c.stabStrength;
+        Json d = Json::array();
+        for (auto& q : c.stabData) { Json e = Json::array(); e.push(std::round(q[0] * 1000) / 1000); e.push(std::round(q[1] * 100000) / 100000); e.push(std::round(q[2] * 100000) / 100000); d.push(e); }
+        s["data"] = d;
+        j["stabilize"] = s;
+    }
+    if (c.type == ClipType::Effect) { j["effect"] = c.effect; j["intensity"] = c.fxIntensity; if (c.fxSpeed != 1) j["fx_speed"] = c.fxSpeed; }
+    if (c.type == ClipType::Shape) { j["shape"] = c.shape; j["width"] = c.shapeW; j["height"] = c.shapeH; j["fill"] = colorToHex(c.fill);
+        if (c.strokeWidth > 0) { j["stroke"] = colorToHex(c.stroke); j["stroke_width"] = c.strokeWidth; } }
     if (!c.followTrack.empty()) {
         Json f = Json::object(); f["tracker"] = c.followTrack; f["dx"] = c.followDx; f["dy"] = c.followDy;
         if (c.followScale) { f["scale"] = true; f["ref"] = c.followRef; }
@@ -266,6 +376,11 @@ Json Project::toJson() const {
         tr.push(tj);
     }
     j["tracks"] = tr;
+    if (!markers.empty()) {
+        Json ma = Json::array();
+        for (auto& m : markers) { Json e = Json::object(); e["t"] = std::round(m.t * 1000) / 1000; if (!m.label.empty()) e["label"] = m.label; e["color"] = colorToHex(m.color); ma.push(e); }
+        j["markers"] = ma;
+    }
     if (!objTracks.empty()) {
         Json arr = Json::array();
         auto r4 = [](double v) { return std::round(v * 10000) / 10000; };
@@ -336,6 +451,13 @@ bool Project::fromJson(const Json& j, std::string& err) {
     }
     settings = st;
     tracks = std::move(tr);
+    markers.clear();
+    for (auto& mj : j["markers"].items()) {
+        Marker m; m.t = mj.get("t", 0.0); m.label = mj.get("label", "");
+        if (mj.has("color")) parseColor(mj["color"].str(), m.color);
+        markers.push_back(m);
+    }
+    std::sort(markers.begin(), markers.end(), [](const Marker& a, const Marker& b) { return a.t < b.t; });
     objTracks.clear();
     for (auto& oj : j["trackers"].items()) {
         ObjTrack o;
@@ -558,6 +680,27 @@ Timeline Timeline::build(const Project& p) {
                     L.camPath = path;
                 }
             }
+            if (c.type == ClipType::Video && c.stabStrength > 0 && c.stabData.size() > 2) {
+                // smooth the camera path; correction = smooth - raw (moving the image against the shake)
+                const auto& D = c.stabData;
+                double sig = 0.15 + std::clamp(c.stabStrength, 0.0, 1.0) * 1.5;  // seconds
+                auto corr = std::make_shared<std::vector<std::array<float, 3>>>(D.size());
+                double maxC = 0;
+                size_t lo = 0;
+                for (size_t i = 0; i < D.size(); i++) {
+                    while (lo < D.size() && D[lo][0] < D[i][0] - 3 * sig) lo++;
+                    double sw = 0, sx = 0, sy = 0;
+                    for (size_t k = lo; k < D.size() && D[k][0] <= D[i][0] + 3 * sig; k++) {
+                        double d = (D[k][0] - D[i][0]) / sig, w = std::exp(-0.5 * d * d);
+                        sw += w; sx += w * D[k][1]; sy += w * D[k][2];
+                    }
+                    float cx = (float)(sx / sw - D[i][1]), cy = (float)(sy / sw - D[i][2]);
+                    (*corr)[i] = {D[i][0], cx, cy};
+                    maxC = std::max({maxC, std::fabs((double)cx), std::fabs((double)cy)});
+                }
+                L.stabCorr = corr;
+                L.stabZoom = 1 + std::min(0.25, 2.0 * maxC);
+            }
             if (!tr.hidden && isVisual(L.clip->type) && !tr.audio) tl.visual.push_back(L);
             if (!tr.muted && L.clip->hasAudio()) tl.audio.push_back(L);
         }
@@ -665,7 +808,23 @@ LayerState Timeline::eval(const Layer& L, double t, int depth) {
     s.wipeL = L.env(EnvKind::WipeL, lt); s.wipeR = L.env(EnvKind::WipeR, lt);
     s.wipeT = L.env(EnvKind::WipeU, lt); s.wipeB = L.env(EnvKind::WipeD, lt);
     s.reveal = std::clamp(L.env(EnvKind::Reveal, lt), 0.0, 1.0);
-    s.srcTime = c.in + lt * c.speed;
+    s.srcTime = c.sourceAt(lt);
+    // stabilisation: shift by the smoothed-minus-raw camera path and zoom in to hide edges
+    if (L.stabCorr && !L.stabCorr->empty() && c.type == ClipType::Video) {
+        const auto& P = *L.stabCorr;
+        double st = s.srcTime, dx, dy;
+        if (st <= P.front()[0]) { dx = P.front()[1]; dy = P.front()[2]; }
+        else if (st >= P.back()[0]) { dx = P.back()[1]; dy = P.back()[2]; }
+        else {
+            size_t lo = 0, hi = P.size() - 1;
+            while (hi - lo > 1) { size_t m = (lo + hi) / 2; if (P[m][0] <= st) lo = m; else hi = m; }
+            double f = (st - P[lo][0]) / std::max(1e-9, (double)(P[hi][0] - P[lo][0]));
+            dx = P[lo][1] + (P[hi][1] - P[lo][1]) * f; dy = P[lo][2] + (P[hi][2] - P[lo][2]) * f;
+        }
+        s.scale *= L.stabZoom;
+        double dw, dh;
+        if (layerDisplaySize(L, s.scale, dw, dh)) { s.x += dx * dw / L.canvasW; s.y += dy * dh / L.canvasH; }
+    }
     // camera follow: move/zoom this clip so the tracked object stays in the centre
     if (L.cam && L.camPath && !L.camPath->empty()) {
         const auto& P = *L.camPath;

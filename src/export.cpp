@@ -293,8 +293,11 @@ bool split(Project& p, const std::string& id, double t, std::string* newId, std:
     double off = t - c->start;
     b.id = p.newClipId();
     b.start = t; b.duration = c->end() - t;
-    if (c->type == ClipType::Video || c->type == ClipType::Audio) b.in = c->in + off * c->speed;
-    for (Anim* a : {&b.x, &b.y, &b.scale, &b.rotation, &b.opacity, &b.vol}) for (auto& k : a->keys) k.t -= off;
+    if ((c->type == ClipType::Video || c->type == ClipType::Audio) && !c->freeze) {
+        if (!c->reverse) b.in = c->sourceAt(off);
+        else { double aIn = c->sourceAt(off) + 1e-4; b.in = c->in; c->in = aIn; }  // reversed: first part plays the END of the range
+    }
+    for (Anim* a : {&b.x, &b.y, &b.scale, &b.rotation, &b.opacity, &b.vol, &b.speedCurve}) for (auto& k : a->keys) k.t -= off;
     b.transition = {}; b.fadeIn = 0; b.animIn = {};
     c->duration = off; c->fadeOut = 0; c->animOut = {};
     p.tracks[ti].clips.push_back(b);
@@ -352,8 +355,8 @@ bool rippleCut(Project& p, double from, double to, std::string& err) {
                 Clip b = c;
                 double off = to - s;
                 b.start = from; b.duration = e - to;
-                if (c.type == ClipType::Video || c.type == ClipType::Audio) b.in = c.in + off * c.speed;
-                for (Anim* a : {&b.x, &b.y, &b.scale, &b.rotation, &b.opacity, &b.vol}) for (auto& k : a->keys) k.t -= off;
+                if ((c.type == ClipType::Video || c.type == ClipType::Audio) && !c.freeze && !c.reverse) b.in = c.sourceAt(off);
+                for (Anim* a : {&b.x, &b.y, &b.scale, &b.rotation, &b.opacity, &b.vol, &b.speedCurve}) for (auto& k : a->keys) k.t -= off;
                 b.fadeIn = 0; b.animIn = {};
                 if (s < from) { b.id = ""; b.transition = {}; }
                 out.push_back(b);
@@ -413,7 +416,7 @@ bool closeGaps(Project& p, const std::string& trackId, std::string& err) {
 
 static bool applyOne(Project& p, const Json& op, std::string& msg, std::string& err) {
     std::string kind = op.get("op", "");
-    static const std::set<std::string> reserved{"op", "src", "track", "start", "in", "duration", "text", "ripple", "at"};
+    static const std::set<std::string> reserved{"op", "src", "track", "start", "in", "duration", "text", "ripple", "at", "effect", "shape", "intensity"};
     auto extra = [&](const std::string& id) {
         Json f = Json::object();
         for (auto& [k, v] : op.members()) if (!reserved.count(k) && k != "id") f[k] = v;
@@ -523,13 +526,149 @@ static bool applyOne(Project& p, const Json& op, std::string& msg, std::string& 
         msg = "settings updated";
         return true;
     }
+    if (kind == "freeze") {
+        std::string nid;
+        if (!freezeFrame(p, id, op.get("at", 0.0), op.get("duration", 2.0), &nid, err)) return false;
+        msg = "freeze frame " + nid;
+        return true;
+    }
+    if (kind == "detach_audio") {
+        std::string nid;
+        if (!detachAudio(p, id, &nid, err)) return false;
+        msg = "audio detached -> " + nid;
+        return true;
+    }
+    if (kind == "speed_preset") {
+        if (!speedPreset(p, id, op.get("preset", ""), err)) return false;
+        msg = "speed preset " + op.get("preset", "");
+        return true;
+    }
+    if (kind == "marker") {
+        Marker m; m.t = op.get("at", 0.0); m.label = op.get("label", "");
+        if (op.has("color")) parseColor(op["color"].str(), m.color);
+        if (op.getBool("remove", false)) {
+            p.markers.erase(std::remove_if(p.markers.begin(), p.markers.end(), [&](const Marker& x) { return std::fabs(x.t - m.t) < 0.05; }), p.markers.end());
+            msg = "marker removed";
+        } else {
+            p.markers.push_back(m);
+            std::sort(p.markers.begin(), p.markers.end(), [](const Marker& a, const Marker& b) { return a.t < b.t; });
+            msg = "marker at " + fmtNum(m.t);
+        }
+        return true;
+    }
+    if (kind == "effect") {
+        Clip c; c.type = ClipType::Effect; c.effect = op.get("effect", "shake"); c.start = op.get("start", 0.0); c.duration = op.get("duration", 2.0);
+        c.fxIntensity = op.get("intensity", 0.5);
+        std::string tid = op.get("track", "");
+        Track* t = nullptr;
+        if (!tid.empty()) t = ensureTrack(p, tid, false);
+        else {
+            for (int i = (int)p.tracks.size() - 1; i >= 0 && !t; i--) {
+                Track& tr = p.tracks[i];
+                if (tr.audio || tr.clips.empty()) continue;
+                bool onlyFx = std::all_of(tr.clips.begin(), tr.clips.end(), [](const Clip& x) { return x.type == ClipType::Effect; });
+                if (onlyFx && !overlapping(tr, c.start, c.end(), "")) t = &tr;
+            }
+            if (!t) { std::string nid; for (int n = 1;; n++) { nid = "FX" + std::to_string(n); if (!p.findTrack(nid)) break; } t = ensureTrack(p, nid, false); }
+        }
+        if (const Clip* o = overlapping(*t, c.start, c.end(), "")) { err = "would overlap clip '" + o->id + "'"; return false; }
+        c.id = p.newClipId(); t->clips.push_back(c); p.sortClips();
+        std::string nid = c.id;
+        if (!renameTo(nid) || !extra(nid)) return false;
+        msg = "added effect " + nid;
+        return true;
+    }
+    if (kind == "shape") {
+        Clip c; c.type = ClipType::Shape; c.shape = op.get("shape", "rect"); c.start = op.get("start", 0.0); c.duration = op.get("duration", 3.0);
+        c.fill = {255, 214, 10, 255};
+        Track* t = ensureTrack(p, op.get("track", ""), false);
+        if (!op.has("track")) {
+            std::string nid; for (int n = 1;; n++) { nid = "S" + std::to_string(n); Track* tt = p.findTrack(nid); if (!tt || !overlapping(*tt, c.start, c.end(), "")) break; }
+            t = ensureTrack(p, nid, false);
+        }
+        if (const Clip* o = overlapping(*t, c.start, c.end(), "")) { err = "would overlap clip '" + o->id + "'"; return false; }
+        c.id = p.newClipId(); t->clips.push_back(c); p.sortClips();
+        std::string nid = c.id;
+        if (!renameTo(nid) || !extra(nid)) return false;
+        msg = "added shape " + nid;
+        return true;
+    }
     if (kind == "close_gaps") {
         if (!closeGaps(p, op.get("track", ""), err)) return false;
         msg = "gaps closed";
         return true;
     }
-    err = "unknown op '" + kind + "' (add,text,color,set,split,delete,move,cut,track,track_set,settings,close_gaps)";
+    err = "unknown op '" + kind + "' (add,text,color,effect,shape,set,split,delete,move,cut,freeze,detach_audio,speed_preset,marker,track,track_set,settings,close_gaps)";
     return false;
+}
+
+bool freezeFrame(Project& p, const std::string& id, double t, double dur, std::string* newId, std::string& err) {
+    int ti;
+    Clip* c = p.findClip(id, &ti);
+    if (!c || c->type != ClipType::Video) { err = "стоп-кадр делается из видеоклипа"; return false; }
+    if (t < c->start - 1e-3 || t > c->end() + 1e-3) { err = "курсор вне клипа"; return false; }
+    double src = c->sourceAt(t - c->start);
+    std::string secondId;
+    if (t > c->start + 0.02 && t < c->end() - 0.02) { if (!split(p, id, t, &secondId, err)) return false; }
+    Track& tr = p.tracks[ti];
+    double at = std::clamp(t, p.findClip(id)->start, p.findClip(id)->end());
+    if (t >= p.findClip(id)->end() - 0.02) at = p.findClip(id)->end();
+    for (auto& x : tr.clips) if (x.start >= at - 1e-6) x.start += dur;
+    Clip f = *p.findClip(id);
+    f.id = p.newClipId();
+    f.start = at; f.duration = dur; f.in = src; f.freeze = true; f.reverse = false;
+    f.speedCurve.keys.clear(); f.speed = 1;
+    f.transition = {}; f.animIn = {}; f.animOut = {}; f.fadeIn = f.fadeOut = 0;
+    for (Anim* a : {&f.x, &f.y, &f.scale, &f.rotation, &f.opacity, &f.vol}) { if (a->animated()) { a->base = a->at(std::max(0.0, at - p.findClip(id)->start)); a->keys.clear(); } }
+    p.tracks[ti].clips.push_back(f);
+    p.sortClips();
+    if (newId) *newId = f.id;
+    return true;
+}
+
+bool detachAudio(Project& p, const std::string& id, std::string* newId, std::string& err) {
+    Clip* c = p.findClip(id);
+    if (!c || c->type != ClipType::Video) { err = "нужен видеоклип"; return false; }
+    if (!probeMedia(p.mediaPath(*c)).hasAudio) { err = "в видео нет звука"; return false; }
+    Clip a = *c;
+    a.id = p.newClipId();
+    a.type = ClipType::Audio;
+    a.mute = false;
+    a.transition = {}; a.animIn = {}; a.animOut = {};
+    a.followTrack.clear(); a.camTrack.clear(); a.maskType.clear(); a.chroma = false; a.bgFill.clear(); a.stabStrength = 0; a.stabData.clear();
+    // find an audio track that is free in this range, else create one
+    Track* dst = nullptr;
+    for (auto& t : p.tracks) if (t.audio) {
+        bool free = true;
+        for (auto& x : t.clips) if (x.start < a.end() - 1e-4 && x.end() > a.start + 1e-4) free = false;
+        if (free) { dst = &t; break; }
+    }
+    if (!dst) { Track t; t.id = p.newTrackId(true); t.audio = true; p.tracks.push_back(t); dst = &p.tracks.back(); }
+    dst->clips.push_back(a);
+    c = p.findClip(id);
+    c->mute = true;
+    p.sortClips();
+    if (newId) *newId = a.id;
+    return true;
+}
+
+bool speedPreset(Project& p, const std::string& id, const std::string& preset, std::string& err) {
+    Clip* c = p.findClip(id);
+    if (!c || (c->type != ClipType::Video && c->type != ClipType::Audio)) { err = "нужен видео- или аудиоклип"; return false; }
+    double D = c->duration;
+    std::vector<std::pair<double, double>> k;  // (fraction of duration, speed)
+    if (preset == "montage") k = {{0, 1.0}, {0.2, 2.5}, {0.4, 0.6}, {0.6, 2.5}, {0.8, 0.6}, {1, 1.5}};
+    else if (preset == "hero") k = {{0, 1.5}, {0.4, 0.25}, {0.6, 0.25}, {1, 1.5}};
+    else if (preset == "bullet") k = {{0, 2.0}, {0.3, 0.2}, {0.7, 0.2}, {1, 2.0}};
+    else if (preset == "jump") k = {{0, 1.0}, {0.45, 1.0}, {0.5, 3.0}, {0.55, 1.0}, {1, 1.0}};
+    else if (preset == "flash_in") k = {{0, 3.0}, {0.35, 1.0}, {1, 1.0}};
+    else if (preset == "flash_out") k = {{0, 1.0}, {0.65, 1.0}, {1, 3.0}};
+    else if (preset.empty() || preset == "none") { c->speedCurve.keys.clear(); return true; }
+    else { err = "unknown speed preset (montage hero bullet jump flash_in flash_out none)"; return false; }
+    c->speedCurve.keys.clear();
+    for (auto& q : k) c->speedCurve.keys.push_back({q.first * D, q.second * c->speed, Ease::InOut});
+    c->speedCurve.base = c->speedCurve.keys.front().v;
+    return true;
 }
 
 bool apply(Project& p, const Json& arr, std::vector<std::string>& log, std::string& err) {

@@ -63,8 +63,11 @@ struct Renderer::Source {
     std::unique_ptr<VideoDecoder> vd;
     Frame img;
     int nw = 0, nh = 0;
+    double fps = 30;
     bool failed = false;
     double lastUse = 0;
+    std::map<int64_t, Frame> rev;  // reverse-playback chunk
+    Frame sharp, bgSmall;          // per-frame scratch (sharpen, blurred background)
 };
 
 Renderer::Renderer(int w, int h, int threads) : maxW(w), maxH(h), pool(threads) {}
@@ -92,7 +95,7 @@ Renderer::Source* Renderer::getSource(const Project& p, const Clip& c) {
         else if (c.type == ClipType::Image) {
             if (!loadImage(path, maxW, maxH, s->img, &s->nw, &s->nh)) s->failed = true;
         } else {
-            s->nw = mi.width; s->nh = mi.height;
+            s->nw = mi.width; s->nh = mi.height; s->fps = mi.fps > 1 ? mi.fps : 30;
             s->vd = std::make_unique<VideoDecoder>();
             if (!mi.hasVideo || !s->vd->open(path, maxW, maxH, decoderThreads)) s->failed = true;
         }
@@ -253,7 +256,7 @@ const Frame* Renderer::textBitmap(const Project& p, const Clip& c, double k, dou
     return &f;
 }
 
-// ---------------- colour matrix ----------------
+// ---------------- colour pipeline ----------------
 struct ColorMat { float m[3][3]; float off[3]; bool identity; };
 static ColorMat buildColor(const Clip& c) {
     ColorMat cm{};
@@ -281,7 +284,7 @@ static ColorMat buildColor(const Clip& c) {
     if (f == "bw" || f == "mono" || f == "grayscale") satM(0);
     else if (f == "sepia" || f == "vintage") {
         float A[3][3] = {{.393f, .769f, .189f}, {.349f, .686f, .168f}, {.272f, .534f, .131f}};
-        if (f == "vintage") {  // blend 50% sepia, lift blacks
+        if (f == "vintage") {
             for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) A[i][j] = 0.5f * A[i][j] + (i == j ? 0.5f : 0);
             mul(A, z); contrastM(0.88f);
             float o[3] = {0.03f, 0.02f, 0.0f}; float I[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}; mul(I, o);
@@ -291,6 +294,16 @@ static ColorMat buildColor(const Clip& c) {
     else if (f == "vivid") { satM(1.35f); contrastM(1.08f); }
     else if (f == "fade") { contrastM(0.8f); satM(0.8f); }
     else if (f == "dramatic") { contrastM(1.3f); satM(0.7f); }
+    if (c.temperature != 0) { float t = (float)c.temperature; diag(1 + 0.18f * t, 1 + 0.03f * t, 1 - 0.2f * t); }
+    if (c.tint != 0) { float t = (float)c.tint; diag(1 + 0.06f * t, 1 - 0.15f * t, 1 + 0.06f * t); }
+    if (c.hue != 0) {  // rotate hue around the grey axis
+        float a = (float)(c.hue * 3.14159265358979 / 180.0), cs = std::cos(a), sn = std::sin(a);
+        const float k = 1.f / 3.f, sq = std::sqrt(1.f / 3.f);
+        float A[3][3] = {{cs + (1 - cs) * k, k * (1 - cs) - sq * sn, k * (1 - cs) + sq * sn},
+                         {k * (1 - cs) + sq * sn, cs + k * (1 - cs), k * (1 - cs) - sq * sn},
+                         {k * (1 - cs) - sq * sn, k * (1 - cs) + sq * sn, cs + k * (1 - cs)}};
+        mul(A, z);
+    }
     if (c.saturation != 1) satM((float)c.saturation);
     if (c.contrast != 1) contrastM((float)c.contrast);
     if (c.brightness != 0) { float I[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}; float o[3]; o[0] = o[1] = o[2] = (float)c.brightness * 0.5f; mul(I, o); }
@@ -312,6 +325,192 @@ void applyColorPreview(const std::string& filter, Frame& f) {
     }
 }
 
+// .cube 3D LUT (cached per file)
+struct Lut3D { int n = 0; std::vector<float> rgb; };
+static std::shared_ptr<Lut3D> loadCube(const std::string& path) {
+    static std::mutex mx;
+    static std::map<std::string, std::pair<int64_t, std::shared_ptr<Lut3D>>> cache;
+    int64_t mt = fileMTime(path);
+    std::lock_guard<std::mutex> lk(mx);
+    auto it = cache.find(path);
+    if (it != cache.end() && it->second.first == mt) return it->second.second;
+    std::string text;
+    std::shared_ptr<Lut3D> L;
+    if (readFile(path, text)) {
+        auto lut = std::make_shared<Lut3D>();
+        size_t p = 0;
+        while (p < text.size()) {
+            size_t e = text.find('\n', p); if (e == std::string::npos) e = text.size();
+            std::string line = text.substr(p, e - p); p = e + 1;
+            if (line.empty() || line[0] == '#') continue;
+            if (line.rfind("LUT_3D_SIZE", 0) == 0) { lut->n = atoi(line.c_str() + 11); continue; }
+            float r, g, b;
+            if ((isdigit((unsigned char)line[0]) || line[0] == '-' || line[0] == '.') && sscanf(line.c_str(), "%f %f %f", &r, &g, &b) == 3) {
+                lut->rgb.push_back(r); lut->rgb.push_back(g); lut->rgb.push_back(b);
+            }
+        }
+        if (lut->n >= 2 && lut->rgb.size() == (size_t)lut->n * lut->n * lut->n * 3) L = lut;
+    }
+    cache[path] = {mt, L};
+    return L;
+}
+
+static void monotoneCurve(std::vector<std::pair<double, double>> pts, float* out256) {
+    if (pts.empty() || pts.front().first > 0) pts.insert(pts.begin(), {0.0, 0.0});
+    if (pts.back().first < 1) pts.push_back({1.0, 1.0});
+    size_t n = pts.size();
+    std::vector<double> d(n - 1), m(n);
+    for (size_t i = 0; i + 1 < n; i++) d[i] = (pts[i + 1].second - pts[i].second) / std::max(1e-6, pts[i + 1].first - pts[i].first);
+    m[0] = d[0]; m[n - 1] = d[n - 2];
+    for (size_t i = 1; i + 1 < n; i++) m[i] = (d[i - 1] * d[i] <= 0) ? 0 : (d[i - 1] + d[i]) / 2;
+    for (size_t i = 0; i + 1 < n; i++) {
+        if (d[i] == 0) { m[i] = m[i + 1] = 0; continue; }
+        double a = m[i] / d[i], b = m[i + 1] / d[i], s = a * a + b * b;
+        if (s > 9) { double t = 3 / std::sqrt(s); m[i] = t * a * d[i]; m[i + 1] = t * b * d[i]; }
+    }
+    for (int k = 0; k < 256; k++) {
+        double x = k / 255.0;
+        size_t i = 0; while (i + 2 < n && x > pts[i + 1].first) i++;
+        double h = std::max(1e-6, pts[i + 1].first - pts[i].first), t = std::clamp((x - pts[i].first) / h, 0.0, 1.0);
+        double t2 = t * t, t3 = t2 * t;
+        double y = (2 * t3 - 3 * t2 + 1) * pts[i].second + (t3 - 2 * t2 + t) * h * m[i] + (-2 * t3 + 3 * t2) * pts[i + 1].second + (t3 - t2) * h * m[i + 1];
+        out256[k] = (float)std::clamp(y, 0.0, 1.0) * 255.f;
+    }
+}
+
+struct Pipe {
+    ColorMat cm;
+    bool has1d = false; float lut1d[256];
+    std::shared_ptr<Lut3D> lut3; float lutMix = 1;
+    float vignette = 0;
+    bool chroma = false; float keyCb = 0, keyCr = 0, sim = 0.25f, smooth = 0.08f, spill = 0.6f; int keyCh = 1;
+    int blend = 0;
+    int mask = 0; float mx = 0.5f, my = 0.5f, mw = 0.6f, mh = 0.6f, mrot = 0, mfeather = 0.03f, mround = 0; bool minv = false;
+    bool flipH = false, flipV = false;
+    bool any() const { return !cm.identity || has1d || lut3 || vignette != 0 || chroma; }
+};
+static int blendCode(const std::string& b) {
+    static const char* names[] = {"normal", "multiply", "screen", "overlay", "add", "lighten", "darken", "soft_light", "difference"};
+    for (int i = 0; i < 9; i++) if (b == names[i]) return i;
+    return 0;
+}
+static Pipe buildPipe(const Clip& c, const std::string& dir, bool colorOps) {
+    Pipe P;
+    P.cm = colorOps ? buildColor(c) : ColorMat{{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}, {0, 0, 0}, true};
+    if (colorOps && (c.shadows != 0 || c.highlights != 0 || !c.curve.empty())) {
+        float cur[256];
+        if (!c.curve.empty()) monotoneCurve(c.curve, cur); else for (int i = 0; i < 256; i++) cur[i] = (float)i;
+        for (int i = 0; i < 256; i++) {
+            double x = i / 255.0;
+            x += c.shadows * 1.0125 * x * (1 - x) * (1 - x);
+            x += c.highlights * 1.0125 * x * x * (1 - x);
+            x = std::clamp(x, 0.0, 1.0);
+            double k = x * 255; int a = (int)k; double f = k - a;
+            P.lut1d[i] = (float)(cur[std::min(a, 255)] * (1 - f) + cur[std::min(a + 1, 255)] * f);
+        }
+        P.has1d = true;
+    }
+    if (colorOps && !c.lut.empty()) { P.lut3 = loadCube(resolvePath(dir, c.lut)); P.lutMix = (float)std::clamp(c.lutMix, 0.0, 1.0); }
+    P.vignette = colorOps ? (float)c.vignette : 0.f;
+    if (c.chroma) {
+        P.chroma = true;
+        float r = c.chromaColor.r / 255.f, g = c.chromaColor.g / 255.f, b = c.chromaColor.b / 255.f;
+        P.keyCb = -0.1146f * r - 0.3854f * g + 0.5f * b; P.keyCr = 0.5f * r - 0.4542f * g - 0.0458f * b;
+        P.sim = (float)c.chromaSim; P.smooth = (float)std::max(0.005, c.chromaSmooth); P.spill = (float)c.chromaSpill;
+        P.keyCh = (g >= r && g >= b) ? 1 : (b >= r ? 2 : 0);
+    }
+    P.blend = blendCode(c.blend);
+    if (!c.maskType.empty()) {
+        P.mask = c.maskType == "rect" ? 1 : c.maskType == "circle" ? 2 : c.maskType == "line" ? 3 : c.maskType == "band" ? 4 : 0;
+        P.mx = (float)c.maskX; P.my = (float)c.maskY; P.mw = (float)c.maskW; P.mh = (float)c.maskH;
+        P.mrot = (float)(c.maskRot * 3.14159265358979 / 180.0); P.mfeather = (float)c.maskFeather; P.mround = (float)c.maskRound; P.minv = c.maskInvert;
+    }
+    P.flipH = c.flipH; P.flipV = c.flipV;
+    return P;
+}
+
+// ---------------- shapes ----------------
+static bool inPoly(const std::vector<std::pair<float, float>>& poly, float x, float y) {
+    bool in = false;
+    for (size_t i = 0, j = poly.size() - 1; i < poly.size(); j = i++) {
+        float xi = poly[i].first, yi = poly[i].second, xj = poly[j].first, yj = poly[j].second;
+        if (((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi + 1e-12f) + xi)) in = !in;
+    }
+    return in;
+}
+static float roundBoxSD(float px, float py, float hw, float hh, float r) {
+    float qx = std::fabs(px) - hw + r, qy = std::fabs(py) - hh + r;
+    float ox = std::max(qx, 0.f), oy = std::max(qy, 0.f);
+    return std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.f) - r;
+}
+static std::vector<std::pair<float, float>> shapePoly(const std::string& s) {
+    std::vector<std::pair<float, float>> p;
+    if (s == "triangle") p = {{0.5f, 0.04f}, {0.97f, 0.94f}, {0.03f, 0.94f}};
+    else if (s == "star") for (int i = 0; i < 10; i++) { double a = -3.14159265358979 / 2 + i * 3.14159265358979 / 5, r = i % 2 ? 0.2 : 0.49; p.push_back({(float)(0.5 + r * std::cos(a)), (float)(0.53 + r * std::sin(a))}); }
+    else if (s == "heart") for (int i = 0; i < 96; i++) { double t = i * 2 * 3.14159265358979 / 96; double x = 16 * std::pow(std::sin(t), 3), y = 13 * std::cos(t) - 5 * std::cos(2 * t) - 2 * std::cos(3 * t) - std::cos(4 * t); p.push_back({(float)(0.5 + x / 34), (float)(0.45 - y / 34)}); }
+    else if (s == "arrow") p = {{0.0f, 0.38f}, {0.6f, 0.38f}, {0.6f, 0.14f}, {1.0f, 0.5f}, {0.6f, 0.86f}, {0.6f, 0.62f}, {0.0f, 0.62f}};
+    else if (s == "check") p = {{0.04f, 0.55f}, {0.17f, 0.42f}, {0.38f, 0.63f}, {0.83f, 0.12f}, {0.96f, 0.25f}, {0.38f, 0.89f}};
+    else if (s == "cross") {
+        float t = 0.1f;
+        std::vector<std::pair<float, float>> plus = {{-t, -0.5f}, {t, -0.5f}, {t, -t}, {0.5f, -t}, {0.5f, t}, {t, t}, {t, 0.5f}, {-t, 0.5f}, {-t, t}, {-0.5f, t}, {-0.5f, -t}, {-t, -t}};
+        float c = std::cos(0.785398f), sn = std::sin(0.785398f);
+        for (auto& q : plus) p.push_back({0.5f + (q.first * c - q.second * sn) * 1.25f, 0.5f + (q.first * sn + q.second * c) * 1.25f});
+    }
+    return p;
+}
+
+const Frame* Renderer::shapeBitmap(const Clip& c, double k, int* nw, int* nh) {
+    char kb[256];
+    snprintf(kb, sizeof kb, "%s|%.3f|%.1f|%.1f|%08x|%08x|%.2f", c.shape.c_str(), k, c.shapeW, c.shapeH, *(const uint32_t*)&c.fill, *(const uint32_t*)&c.stroke, c.strokeWidth);
+    TextEntry& te = texts["shape:" + c.id];
+    te.lastUse = nowSec();
+    if (te.key == kb && te.f.valid()) { *nw = (int)std::lround(te.f.w / k); *nh = (int)std::lround(te.f.h / k); return &te.f; }
+    te.key = kb;
+    int sw = (int)std::lround(c.strokeWidth * k);
+    int bw = std::max(2, (int)std::lround(c.shapeW * k)), bh = std::max(2, (int)std::lround(c.shapeH * k));
+    int pad = sw + 2, W = bw + 2 * pad, H = bh + 2 * pad;
+    std::vector<uint8_t> cov((size_t)W * H, 0);
+    auto poly = shapePoly(c.shape);
+    const int SS = 4;
+    pool.parallelFor(H, [&](int y) {
+        for (int x = 0; x < W; x++) {
+            int hits = 0;
+            for (int sy = 0; sy < SS; sy++) for (int sx = 0; sx < SS; sx++) {
+                float u = (x - pad + (sx + 0.5f) / SS) / bw, v = (y - pad + (sy + 0.5f) / SS) / bh;
+                bool in = false;
+                const std::string& s = c.shape;
+                if (s == "circle") in = (u - 0.5f) * (u - 0.5f) + (v - 0.5f) * (v - 0.5f) * ((float)bh * bh) / ((float)bh * bh) <= 0.25f;
+                else if (s == "ring") { float d = std::sqrt((u - 0.5f) * (u - 0.5f) + (v - 0.5f) * (v - 0.5f)); in = d <= 0.5f && d >= 0.5f - std::max(0.04f, (float)(c.strokeWidth / std::max(1.0, c.shapeW)) * 0 + 0.08f); }
+                else if (s == "line") in = u >= 0 && u <= 1 && std::fabs(v - 0.5f) <= 0.06f;
+                else if (s == "bubble") {
+                    in = roundBoxSD((u - 0.5f) * bw, (v - 0.38f) * bh, bw * 0.5f, bh * 0.38f, std::min(bw, bh) * 0.12f) <= 0;
+                    if (!in) in = inPoly({{0.22f, 0.7f}, {0.4f, 0.7f}, {0.16f, 0.98f}}, u, v);
+                } else if (s == "rect" || poly.empty()) in = roundBoxSD((u - 0.5f) * bw, (v - 0.5f) * bh, bw * 0.5f, bh * 0.5f, std::min(bw, bh) * 0.08f) <= 0;
+                else in = inPoly(poly, u, v);
+                hits += in;
+            }
+            cov[(size_t)y * W + x] = (uint8_t)(hits * 255 / (SS * SS));
+        }
+    });
+    std::vector<uint8_t> st;
+    if (sw > 0) dilate(cov, st, W, H, sw);
+    Frame& f = te.f;
+    f.w = W; f.h = H; f.px.assign((size_t)W * H, 0);
+    auto over = [](float* d, const RGBA& col, float a) {
+        float sa = a * col.a / 255.f;
+        d[0] = col.r / 255.f * sa + d[0] * (1 - sa); d[1] = col.g / 255.f * sa + d[1] * (1 - sa);
+        d[2] = col.b / 255.f * sa + d[2] * (1 - sa); d[3] = sa + d[3] * (1 - sa);
+    };
+    for (size_t i = 0; i < cov.size(); i++) {
+        float d[4] = {0, 0, 0, 0};
+        if (sw > 0 && st[i]) over(d, c.stroke, st[i] / 255.f);
+        if (cov[i]) over(d, c.fill, cov[i] / 255.f);
+        f.px[i] = ((uint32_t)(d[3] * 255 + 0.5f) << 24) | ((uint32_t)(d[0] * 255 + 0.5f) << 16) | ((uint32_t)(d[1] * 255 + 0.5f) << 8) | (uint32_t)(d[2] * 255 + 0.5f);
+    }
+    *nw = (int)std::lround(W / k); *nh = (int)std::lround(H / k);
+    return &f;
+}
+
 // ---------------- layer blit ----------------
 struct Blit {
     const Frame* src;
@@ -319,10 +518,10 @@ struct Blit {
     double u0, u1, v0, v1;              // source uv crop window
     double wl, wr, wt, wb;              // visible layer-uv window (wipes)
     float opacity;
-    ColorMat cm;
+    const Pipe* P;
 };
 
-static inline uint32_t sampleBilinear(const Frame& f, float x, float y, float out[4]) {
+static inline void sampleBilinear(const Frame& f, float x, float y, float out[4]) {
     int w = f.w, h = f.h;
     x = std::clamp(x, 0.f, (float)(w - 1)); y = std::clamp(y, 0.f, (float)(h - 1));
     int x0 = (int)x, y0 = (int)y;
@@ -334,18 +533,54 @@ static inline uint32_t sampleBilinear(const Frame& f, float x, float y, float ou
         int s = ch * 8;
         out[ch] = (((a >> s) & 255) * w00 + ((b >> s) & 255) * w10 + ((c >> s) & 255) * w01 + ((d >> s) & 255) * w11);
     }
-    return 0;
+}
+
+static inline float smoothstep(float e0, float e1, float x) {
+    float t = std::clamp((x - e0) / (e1 - e0), 0.f, 1.f);
+    return t * t * (3 - 2 * t);
+}
+
+static inline float maskCoverage(const Pipe& P, float a, float b, float dw, float dh) {
+    // point in layer pixels relative to the mask centre, rotated into mask space
+    float px = (a - P.mx) * dw, py = (b - P.my) * dh;
+    float cs = std::cos(P.mrot), sn = std::sin(P.mrot);
+    float qx = px * cs + py * sn, qy = -px * sn + py * cs;
+    float hw = std::max(0.5f, P.mw * dw * 0.5f), hh = std::max(0.5f, P.mh * dh * 0.5f);
+    float fe = std::max(1.f, P.mfeather * std::min(dw, dh));
+    float sd;
+    if (P.mask == 1) sd = roundBoxSD(qx, qy, hw, hh, P.mround * std::min(hw, hh));
+    else if (P.mask == 2) { float l = std::sqrt((qx / hw) * (qx / hw) + (qy / hh) * (qy / hh)); sd = (l - 1) * std::min(hw, hh); }
+    else if (P.mask == 3) sd = qy;
+    else sd = std::fabs(qy) - hh;
+    float cov = 1 - smoothstep(-fe * 0.5f, fe * 0.5f, sd);
+    return P.minv ? 1 - cov : cov;
+}
+
+static inline float blendCh(int mode, float d, float s) {  // d,s in 0..1
+    switch (mode) {
+        case 1: return d * s;
+        case 2: return 1 - (1 - d) * (1 - s);
+        case 3: return d < 0.5f ? 2 * d * s : 1 - 2 * (1 - d) * (1 - s);
+        case 4: return std::min(1.f, d + s);
+        case 5: return std::max(d, s);
+        case 6: return std::min(d, s);
+        case 7: return (1 - 2 * s) * d * d + 2 * s * d;
+        case 8: return std::fabs(d - s);
+        default: return s;
+    }
 }
 
 static void blitRows(const Blit& B, Frame& out, int y0, int y1, int x0, int x1) {
     const Frame& S = *B.src;
+    const Pipe& P = *B.P;
     float sw = (float)S.w, sh = (float)S.h;
     float idw = (float)(1.0 / B.dw), idh = (float)(1.0 / B.dh);
     float cr = (float)B.cosr, sr = (float)B.sinr;
     float du = (float)(B.u1 - B.u0), dv = (float)(B.v1 - B.v0);
     float wl = (float)B.wl, wr = (float)B.wr, wt = (float)B.wt, wb = (float)B.wb;
     float dwf = (float)B.dw, dhf = (float)B.dh;
-    bool fullWin = wl <= 0 && wr >= 1 && wt <= 0 && wb >= 1;
+    bool colorAny = P.any();
+    const Lut3D* L3 = P.lut3.get();
     for (int y = y0; y < y1; y++) {
         uint32_t* row = out.px.data() + (size_t)y * out.w;
         float dy = y + 0.5f - (float)B.cy;
@@ -353,26 +588,85 @@ static void blitRows(const Blit& B, Frame& out, int y0, int y1, int x0, int x1) 
             float dx = x + 0.5f - (float)B.cx;
             float lx = dx * cr + dy * sr, ly = -dx * sr + dy * cr;
             float a = lx * idw + 0.5f, b = ly * idh + 0.5f;
-            // edge coverage (anti-aliased borders) in output pixels
             float ca = std::min(a - wl, wr - a) * dwf + 0.5f;
             float cb = std::min(b - wt, wb - b) * dhf + 0.5f;
             if (ca <= 0 || cb <= 0) continue;
             float cov = std::min(ca, 1.f) * std::min(cb, 1.f);
-            (void)fullWin;
+            if (P.mask) { cov *= maskCoverage(P, a, b, dwf, dhf); if (cov <= 0.002f) continue; }
+            float sa_ = P.flipH ? 1 - a : a, sb_ = P.flipV ? 1 - b : b;
             float s[4];
-            sampleBilinear(S, (float)(B.u0 + a * du) * sw - 0.5f, (float)(B.v0 + b * dv) * sh - 0.5f, s);
-            float f = cov * B.opacity;
+            sampleBilinear(S, (float)(B.u0 + sa_ * du) * sw - 0.5f, (float)(B.v0 + sb_ * dv) * sh - 0.5f, s);
             float sb = s[0], sg = s[1], srr = s[2], sa = s[3];
-            if (!B.cm.identity) {
-                float r = B.cm.m[0][0] * srr + B.cm.m[0][1] * sg + B.cm.m[0][2] * sb + B.cm.off[0] * sa;
-                float g = B.cm.m[1][0] * srr + B.cm.m[1][1] * sg + B.cm.m[1][2] * sb + B.cm.off[1] * sa;
-                float bb = B.cm.m[2][0] * srr + B.cm.m[2][1] * sg + B.cm.m[2][2] * sb + B.cm.off[2] * sa;
-                srr = std::clamp(r, 0.f, sa); sg = std::clamp(g, 0.f, sa); sb = std::clamp(bb, 0.f, sa);
+            if (sa <= 0.5f) continue;
+            if (colorAny) {
+                float inv = 255.f / sa;  // unpremultiply
+                float r = srr * inv, g = sg * inv, bb = sb * inv;
+                if (P.chroma) {
+                    float rn = r / 255, gn = g / 255, bn = bb / 255;
+                    float cbv = -0.1146f * rn - 0.3854f * gn + 0.5f * bn, crv = 0.5f * rn - 0.4542f * gn - 0.0458f * bn;
+                    float dist = std::sqrt((cbv - P.keyCb) * (cbv - P.keyCb) + (crv - P.keyCr) * (crv - P.keyCr));
+                    float k = smoothstep(P.sim, P.sim + P.smooth, dist);
+                    sa *= k;
+                    if (sa <= 0.5f) continue;
+                    // spill suppression on the key channel
+                    float* ch[3] = {&r, &g, &bb};
+                    float o1 = *ch[(P.keyCh + 1) % 3], o2 = *ch[(P.keyCh + 2) % 3];
+                    float lim = std::max(o1, o2);
+                    if (*ch[P.keyCh] > lim) *ch[P.keyCh] -= (*ch[P.keyCh] - lim) * P.spill;
+                }
+                if (!P.cm.identity) {
+                    float r2 = P.cm.m[0][0] * r + P.cm.m[0][1] * g + P.cm.m[0][2] * bb + P.cm.off[0] * 255;
+                    float g2 = P.cm.m[1][0] * r + P.cm.m[1][1] * g + P.cm.m[1][2] * bb + P.cm.off[1] * 255;
+                    float b2 = P.cm.m[2][0] * r + P.cm.m[2][1] * g + P.cm.m[2][2] * bb + P.cm.off[2] * 255;
+                    r = std::clamp(r2, 0.f, 255.f); g = std::clamp(g2, 0.f, 255.f); bb = std::clamp(b2, 0.f, 255.f);
+                }
+                if (P.has1d) {
+                    auto L = [&](float v) { float k = std::clamp(v, 0.f, 255.f); int i = (int)k; float f = k - i; return P.lut1d[i] * (1 - f) + P.lut1d[std::min(i + 1, 255)] * f; };
+                    r = L(r); g = L(g); bb = L(bb);
+                }
+                if (L3) {
+                    int n = L3->n; float fr = r / 255 * (n - 1), fg = g / 255 * (n - 1), fb = bb / 255 * (n - 1);
+                    int ir = std::min((int)fr, n - 2), ig = std::min((int)fg, n - 2), ib = std::min((int)fb, n - 2);
+                    float tr = fr - ir, tg = fg - ig, tb = fb - ib;
+                    float res[3] = {0, 0, 0};
+                    for (int k = 0; k < 8; k++) {
+                        int dr = k & 1, dg = (k >> 1) & 1, db = (k >> 2) & 1;
+                        float w = (dr ? tr : 1 - tr) * (dg ? tg : 1 - tg) * (db ? tb : 1 - tb);
+                        size_t idx = (((size_t)(ib + db) * n + (ig + dg)) * n + (ir + dr)) * 3;  // .cube: red fastest
+                        res[0] += w * L3->rgb[idx]; res[1] += w * L3->rgb[idx + 1]; res[2] += w * L3->rgb[idx + 2];
+                    }
+                    float m = P.lutMix;
+                    r = r * (1 - m) + std::clamp(res[0], 0.f, 1.f) * 255 * m;
+                    g = g * (1 - m) + std::clamp(res[1], 0.f, 1.f) * 255 * m;
+                    bb = bb * (1 - m) + std::clamp(res[2], 0.f, 1.f) * 255 * m;
+                }
+                if (P.vignette != 0) {
+                    float rr = std::sqrt((a - 0.5f) * (a - 0.5f) + (b - 0.5f) * (b - 0.5f));
+                    float v = smoothstep(0.25f, 0.75f, rr) * P.vignette;
+                    if (v > 0) { r *= 1 - v; g *= 1 - v; bb *= 1 - v; }
+                    else { r += (255 - r) * -v; g += (255 - g) * -v; bb += (255 - bb) * -v; }
+                }
+                float k = sa / 255.f;  // re-premultiply
+                srr = r * k; sg = g * k; sb = bb * k;
+            }
+            float f = cov * B.opacity;
+            uint32_t d = row[x];
+            float db_ = (float)(d & 255), dg = (float)((d >> 8) & 255), dr = (float)((d >> 16) & 255), da = (float)(d >> 24);
+            if (P.blend) {
+                // blend unpremultiplied source colour with the destination, then mix by source alpha
+                float ia = sa > 0 ? 1.f / sa : 0;
+                float rs = srr * ia, gs = sg * ia, bs = sb * ia;
+                float rB = blendCh(P.blend, dr / 255, rs) * 255, gB = blendCh(P.blend, dg / 255, gs) * 255, bB = blendCh(P.blend, db_ / 255, bs) * 255;
+                float al = sa / 255.f * f;
+                uint32_t orr = (uint32_t)std::min(255.f, dr + (rB - dr) * al + 0.5f);
+                uint32_t og = (uint32_t)std::min(255.f, dg + (gB - dg) * al + 0.5f);
+                uint32_t ob = (uint32_t)std::min(255.f, db_ + (bB - db_) * al + 0.5f);
+                uint32_t oa = (uint32_t)std::min(255.f, da + (255 - da) * al + 0.5f);
+                row[x] = (oa << 24) | (orr << 16) | (og << 8) | ob;
+                continue;
             }
             float inv = 1.f - sa * f * (1.f / 255.f);
-            uint32_t d = row[x];
-            float db = (float)(d & 255), dg = (float)((d >> 8) & 255), dr = (float)((d >> 16) & 255), da = (float)(d >> 24);
-            uint32_t ob = (uint32_t)std::min(255.f, sb * f + db * inv + 0.5f);
+            uint32_t ob = (uint32_t)std::min(255.f, sb * f + db_ * inv + 0.5f);
             uint32_t og = (uint32_t)std::min(255.f, sg * f + dg * inv + 0.5f);
             uint32_t orr = (uint32_t)std::min(255.f, srr * f + dr * inv + 0.5f);
             uint32_t oa = (uint32_t)std::min(255.f, sa * f + da * inv + 0.5f);
@@ -381,12 +675,242 @@ static void blitRows(const Blit& B, Frame& out, int y0, int y1, int x0, int x1) 
     }
 }
 
+// ---------------- helpers: blur / sharpen / small copies ----------------
+static void downscaleBox(const Frame& src, Frame& dst, int w) {
+    w = std::max(4, std::min(w, src.w));
+    int h = std::max(4, src.h * w / src.w);
+    dst.w = w; dst.h = h; dst.px.resize((size_t)w * h);
+    for (int y = 0; y < h; y++) {
+        int sy0 = y * src.h / h, sy1 = std::max(sy0 + 1, (y + 1) * src.h / h);
+        for (int x = 0; x < w; x++) {
+            int sx0 = x * src.w / w, sx1 = std::max(sx0 + 1, (x + 1) * src.w / w);
+            uint32_t acc[4] = {0, 0, 0, 0}; int n = 0;
+            for (int yy = sy0; yy < sy1; yy += std::max(1, (sy1 - sy0) / 4))
+                for (int xx = sx0; xx < sx1; xx += std::max(1, (sx1 - sx0) / 4)) {
+                    uint32_t p = src.px[(size_t)yy * src.w + xx];
+                    for (int c = 0; c < 4; c++) acc[c] += (p >> (c * 8)) & 255;
+                    n++;
+                }
+            dst.px[(size_t)y * w + x] = (acc[0] / n) | ((acc[1] / n) << 8) | ((acc[2] / n) << 16) | ((acc[3] / n) << 24);
+        }
+    }
+}
+static void boxBlurFrame(Frame& f, int r, int passes = 3) {
+    if (r <= 0) return;
+    std::vector<uint32_t> tmp(f.px.size());
+    auto pass = [&](const std::vector<uint32_t>& in, std::vector<uint32_t>& out, bool horiz) {
+        int W = f.w, H = f.h, n = horiz ? W : H, lines = horiz ? H : W;
+        for (int l = 0; l < lines; l++) {
+            uint32_t acc[4] = {0, 0, 0, 0};
+            auto at = [&](int i) -> uint32_t { i = std::clamp(i, 0, n - 1); return horiz ? in[(size_t)l * W + i] : in[(size_t)i * W + l]; };
+            for (int i = -r; i <= r; i++) { uint32_t p = at(i); for (int c = 0; c < 4; c++) acc[c] += (p >> (c * 8)) & 255; }
+            for (int i = 0; i < n; i++) {
+                uint32_t v = 0;
+                for (int c = 0; c < 4; c++) v |= (acc[c] / (2 * r + 1)) << (c * 8);
+                if (horiz) out[(size_t)l * W + i] = v; else out[(size_t)i * W + l] = v;
+                uint32_t pa = at(i + r + 1), pr = at(i - r);
+                for (int c = 0; c < 4; c++) acc[c] += ((pa >> (c * 8)) & 255) - ((pr >> (c * 8)) & 255);
+            }
+        }
+    };
+    for (int k = 0; k < passes; k++) { pass(f.px, tmp, true); pass(tmp, f.px, false); }
+}
+static void sharpenFrame(const Frame& src, Frame& dst, float amount, ThreadPool& pool) {
+    dst.w = src.w; dst.h = src.h; dst.px.resize(src.px.size());
+    int W = src.w, H = src.h;
+    pool.parallelFor(H, [&](int y) {
+        for (int x = 0; x < W; x++) {
+            uint32_t c = src.px[(size_t)y * W + x];
+            if (x == 0 || y == 0 || x == W - 1 || y == H - 1) { dst.px[(size_t)y * W + x] = c; continue; }
+            uint32_t v = c & 0xFF000000u;
+            for (int ch = 0; ch < 3; ch++) {
+                int s = ch * 8;
+                int ctr = (c >> s) & 255;
+                int sum = ((src.px[(size_t)(y - 1) * W + x] >> s) & 255) + ((src.px[(size_t)(y + 1) * W + x] >> s) & 255) +
+                          ((src.px[(size_t)y * W + x - 1] >> s) & 255) + ((src.px[(size_t)y * W + x + 1] >> s) & 255);
+                int val = (int)(ctr + amount * (ctr * 4 - sum) * 0.5f);
+                v |= (uint32_t)std::clamp(val, 0, 255) << s;
+            }
+            dst.px[(size_t)y * W + x] = v;
+        }
+    });
+}
+
+// ---------------- effect layers (adjustment layers) ----------------
+static inline float hash1(double x) { double s = std::sin(x * 12.9898 + 78.233) * 43758.5453; return (float)(s - std::floor(s)); }
+static inline float noise1(double t) { double i = std::floor(t); float f = (float)(t - i); float a = hash1(i), b = hash1(i + 1); float u = f * f * (3 - 2 * f); return (a + (b - a) * u) * 2 - 1; }
+
+static void sampleCanvas(const std::vector<uint32_t>& src, int W, int H, float x, float y, uint32_t& out) {
+    x = std::clamp(x, 0.f, (float)W - 1.001f); y = std::clamp(y, 0.f, (float)H - 1.001f);
+    int x0 = (int)x, y0 = (int)y; float fx = x - x0, fy = y - y0;
+    uint32_t a = src[(size_t)y0 * W + x0], b = src[(size_t)y0 * W + x0 + 1], c = src[(size_t)(y0 + 1) * W + x0], d = src[(size_t)(y0 + 1) * W + x0 + 1];
+    uint32_t v = 0;
+    for (int ch = 0; ch < 4; ch++) {
+        int s = ch * 8;
+        float r = ((a >> s) & 255) * (1 - fx) * (1 - fy) + ((b >> s) & 255) * fx * (1 - fy) + ((c >> s) & 255) * (1 - fx) * fy + ((d >> s) & 255) * fx * fy;
+        v |= (uint32_t)(r + 0.5f) << s;
+    }
+    out = v;
+}
+
+void Renderer::applyEffect(const Clip& c, double lt, double strength, Frame& out) {
+    int W = out.w, H = out.h;
+    float I = (float)std::clamp(c.fxIntensity * strength, 0.0, 2.0);
+    if (I <= 0.001f) return;
+    double t = lt * std::max(0.05, c.fxSpeed);
+    const std::string& e = c.effect;
+    fxTmp = out.px;  // copy of the current canvas
+    auto transform = [&](float scale, float ox, float oy, float rot) {
+        float cs = std::cos(rot), sn = std::sin(rot), cx = W / 2.f, cy = H / 2.f;
+        pool.parallelFor(H, [&](int y) {
+            for (int x = 0; x < W; x++) {
+                float dx = (x + 0.5f - cx - ox) / scale, dy = (y + 0.5f - cy - oy) / scale;
+                float sx = dx * cs + dy * sn + cx - 0.5f, sy = -dx * sn + dy * cs + cy - 0.5f;
+                sampleCanvas(fxTmp, W, H, sx, sy, out.px[(size_t)y * W + x]);
+            }
+        });
+    };
+    if (e == "shake") {
+        float A = I * 0.03f * W;
+        transform(1 + 0.07f * I, A * noise1(t * 9), A * noise1(t * 9 + 57), 0.03f * I * noise1(t * 7 + 13));
+    } else if (e == "zoom_pulse") {
+        double ph = t * 2 - std::floor(t * 2);
+        float pulse = (float)std::max(0.0, 1 - ph * 3);
+        transform(1 + 0.12f * I * pulse * pulse, 0, 0, 0);
+    } else if (e == "blur") {
+        int target = std::max(8, (int)(W / (1 + I * 12)));
+        Frame small, src; src.w = W; src.h = H; src.px.swap(fxTmp);
+        downscaleBox(src, small, target);
+        boxBlurFrame(small, std::max(1, (int)(I * 3)), 2);
+        pool.parallelFor(H, [&](int y) {
+            for (int x = 0; x < W; x++) {
+                float fx = (x + 0.5f) * small.w / W - 0.5f, fy = (y + 0.5f) * small.h / H - 0.5f;
+                sampleCanvas(small.px, small.w, small.h, fx, fy, out.px[(size_t)y * W + x]);
+            }
+        });
+        src.px.swap(fxTmp);
+    } else if (e == "rgb_split" || e == "glitch" || e == "vhs") {
+        float shift = (e == "vhs" ? 0.006f : 0.012f) * I * W;
+        uint32_t seed = (uint32_t)std::floor(t / 0.08);
+        bool glitchOn = e != "glitch" || hash1(seed * 1.7) < 0.35 + 0.5 * I;
+        if (e == "glitch" && !glitchOn) return;
+        std::vector<int> rowShift(H, 0);
+        if (e == "glitch") {
+            int bands = 3 + (int)(hash1(seed) * 6);
+            for (int k = 0; k < bands; k++) {
+                int y0 = (int)(hash1(seed * 3.1 + k) * H), h = (int)(hash1(seed * 5.3 + k) * H * 0.08) + 2;
+                int sh = (int)((hash1(seed * 7.7 + k) * 2 - 1) * 0.08 * W * I);
+                for (int y = y0; y < std::min(H, y0 + h); y++) rowShift[y] = sh;
+            }
+        }
+        pool.parallelFor(H, [&](int y) {
+            int rs = rowShift[y];
+            float jit = e == "vhs" ? 2.f * I * noise1(y * 0.05 + t * 30) : 0.f;
+            for (int x = 0; x < W; x++) {
+                uint32_t pr, pg, pb;
+                sampleCanvas(fxTmp, W, H, x - rs - shift + jit, (float)y, pr);
+                sampleCanvas(fxTmp, W, H, x - rs + jit, (float)y, pg);
+                sampleCanvas(fxTmp, W, H, x - rs + shift + jit, (float)y, pb);
+                uint32_t v = (pg & 0xFF00FF00u) | (pr & 0x00FF0000u) | (pb & 0x000000FFu);
+                if (e == "vhs") {
+                    float dark = (y & 1) ? 1 - 0.18f * I : 1.f;
+                    float n = (hash1(x * 0.37 + y * 1.13 + t * 91) - 0.5f) * 40 * I;
+                    uint32_t o = v & 0xFF000000u;
+                    for (int ch = 0; ch < 3; ch++) { float cv = ((v >> (ch * 8)) & 255) * dark + n; o |= (uint32_t)std::clamp(cv, 0.f, 255.f) << (ch * 8); }
+                    v = o;
+                }
+                out.px[(size_t)y * W + x] = v;
+            }
+        });
+    } else if (e == "flash") {
+        double ph = t - std::floor(t);
+        float a = (float)(I * std::max(0.0, 1 - ph * 4));
+        if (a <= 0) return;
+        for (auto& p : out.px) {
+            uint32_t o = p & 0xFF000000u;
+            for (int ch = 0; ch < 3; ch++) { float v = ((p >> (ch * 8)) & 255); o |= (uint32_t)(v + (255 - v) * a) << (ch * 8); }
+            p = o;
+        }
+    } else if (e == "pixelate") {
+        int bs = std::max(2, (int)(I * 0.04f * W));
+        pool.parallelFor((H + bs - 1) / bs, [&](int by) {
+            for (int bx = 0; bx * bs < W; bx++) {
+                int cx = std::min(W - 1, bx * bs + bs / 2), cy = std::min(H - 1, by * bs + bs / 2);
+                uint32_t v = fxTmp[(size_t)cy * W + cx];
+                for (int y = by * bs; y < std::min(H, (by + 1) * bs); y++) for (int x = bx * bs; x < std::min(W, (bx + 1) * bs); x++) out.px[(size_t)y * W + x] = v;
+            }
+        });
+    } else if (e == "letterbox") {
+        int bar = (int)(H * 0.12f * std::min(1.f, I) * 1.0f);
+        for (int y = 0; y < bar; y++) { std::fill(out.px.begin() + (size_t)y * W, out.px.begin() + (size_t)(y + 1) * W, 0xFF000000u); std::fill(out.px.begin() + (size_t)(H - 1 - y) * W, out.px.begin() + (size_t)(H - y) * W, 0xFF000000u); }
+    } else if (e == "invert") {
+        float a = std::min(1.f, I);
+        for (auto& p : out.px) {
+            uint32_t o = p & 0xFF000000u;
+            for (int ch = 0; ch < 3; ch++) { float v = ((p >> (ch * 8)) & 255); o |= (uint32_t)(v + (255 - 2 * v) * a) << (ch * 8); }
+            p = o;
+        }
+    } else if (e == "grain") {
+        uint32_t seed = (uint32_t)(t * 24);
+        pool.parallelFor(H, [&](int y) {
+            for (int x = 0; x < W; x++) {
+                uint32_t& p = out.px[(size_t)y * W + x];
+                float n = (hash1(x * 0.731 + y * 1.379 + seed * 17.13) - 0.5f) * 60 * I;
+                uint32_t o = p & 0xFF000000u;
+                for (int ch = 0; ch < 3; ch++) o |= (uint32_t)std::clamp(((p >> (ch * 8)) & 255) + n, 0.f, 255.f) << (ch * 8);
+                p = o;
+            }
+        });
+    } else if (e == "vignette") {
+        pool.parallelFor(H, [&](int y) {
+            for (int x = 0; x < W; x++) {
+                float u = (x + 0.5f) / W - 0.5f, v = (y + 0.5f) / H - 0.5f;
+                float k = 1 - smoothstep(0.25f, 0.75f, std::sqrt(u * u + v * v)) * std::min(1.f, I);
+                uint32_t& p = out.px[(size_t)y * W + x];
+                uint32_t o = p & 0xFF000000u;
+                for (int ch = 0; ch < 3; ch++) o |= (uint32_t)(((p >> (ch * 8)) & 255) * k) << (ch * 8);
+                p = o;
+            }
+        });
+    } else if (e == "mirror") {
+        for (int y = 0; y < H; y++) for (int x = W / 2; x < W; x++) out.px[(size_t)y * W + x] = fxTmp[(size_t)y * W + (W - 1 - x)];
+    }
+}
+
+// ---------------- frames from sources (reverse playback, sharpen) ----------------
+const Frame* Renderer::sourceFrame(Source* src, const Clip& c, double srcTime) {
+    if (c.type == ClipType::Image) return &src->img;
+    const Frame* f = nullptr;
+    if (c.reverse && !c.freeze) {
+        // playing backwards: decode a short chunk forward once, then serve it in reverse
+        double fps = src->fps > 1 ? src->fps : 30;
+        int64_t k = (int64_t)std::floor(srcTime * fps);
+        auto it = src->rev.find(k);
+        if (it == src->rev.end()) {
+            src->rev.clear();
+            const int N = 12;
+            for (int64_t j = std::max<int64_t>(0, k - N + 1); j <= k; j++) {
+                const Frame* fr = src->vd->frameAt((j + 0.5) / fps);
+                if (fr) src->rev[j] = *fr;
+            }
+            it = src->rev.find(k);
+            if (it == src->rev.end()) { f = src->vd->frameAt(srcTime); }
+        }
+        if (!f && it != src->rev.end()) f = &it->second;
+    } else f = src->vd->frameAt(srcTime);
+    if (f && c.sharpen > 0.01) {
+        sharpenFrame(*f, src->sharp, (float)c.sharpen, pool);
+        f = &src->sharp;
+    }
+    return f;
+}
+
 void Renderer::render(const Project& p, const Timeline& tl, double t, Frame& out, int outW, int outH) {
     mediaInit();
     out.w = outW; out.h = outH;
     out.px.resize((size_t)outW * outH);
     const RGBA& bg = p.settings.background;
-    uint32_t bgc = ((uint32_t)bg.a << 24) | ((uint32_t)(bg.r * bg.a / 255) << 16) | ((uint32_t)(bg.g * bg.a / 255) << 8) | (uint32_t)(bg.b * bg.a / 255);
+    uint32_t bgc = transparent ? 0u : ((uint32_t)bg.a << 24) | ((uint32_t)(bg.r * bg.a / 255) << 16) | ((uint32_t)(bg.g * bg.a / 255) << 8) | (uint32_t)(bg.b * bg.a / 255);
     std::fill(out.px.begin(), out.px.end(), bgc);
     double W = p.settings.width, H = p.settings.height;
     double kx = outW / W, ky = outH / H;
@@ -397,14 +921,23 @@ void Renderer::render(const Project& p, const Timeline& tl, double t, Frame& out
         if (t < L.start || t >= L.end) continue;
         const Clip& c = *L.clip;
         LayerState s = Timeline::eval(L, t);
+        if (c.type == ClipType::Effect) {  // adjustment layer: process everything drawn so far
+            applyEffect(c, t - c.start, s.opacity, out);
+            continue;
+        }
         if (s.opacity <= 0.002 || s.scale <= 0) continue;
         const Frame* f = nullptr;
         double nw = 0, nh = 0;
         std::string fit = c.fit;
+        Source* srcp = nullptr;
         if (c.type == ClipType::Text) {
             if (c.text.empty() || s.reveal <= 0) continue;
             int iw, ih;
             f = textBitmap(p, c, kx, s.reveal, &iw, &ih);
+            nw = iw; nh = ih; fit = "none";
+        } else if (c.type == ClipType::Shape) {
+            int iw, ih;
+            f = shapeBitmap(c, kx, &iw, &ih);
             nw = iw; nh = ih; fit = "none";
         } else if (c.type == ClipType::Color) {
             uint32_t a = c.fill.a;
@@ -412,12 +945,11 @@ void Renderer::render(const Project& p, const Timeline& tl, double t, Frame& out
             std::fill(solid.px.begin(), solid.px.end(), col);
             f = &solid; nw = W; nh = H; fit = "stretch";
         } else {
-            Source* src = getSource(p, c);
-            if (!src) continue;
-            if (c.type == ClipType::Image) f = &src->img;
-            else f = src->vd->frameAt(s.srcTime);
+            srcp = getSource(p, c);
+            if (!srcp) continue;
+            f = sourceFrame(srcp, c, s.srcTime);
             if (!f || !f->valid()) continue;
-            nw = src->nw > 0 ? src->nw : f->w; nh = src->nh > 0 ? src->nh : f->h;
+            nw = srcp->nw > 0 ? srcp->nw : f->w; nh = srcp->nh > 0 ? srcp->nh : f->h;
         }
         double cl = std::clamp(c.cropL, 0.0, 0.95), cr = std::clamp(c.cropR, 0.0, 0.95);
         double ct = std::clamp(c.cropT, 0.0, 0.95), cb = std::clamp(c.cropB, 0.0, 0.95);
@@ -429,6 +961,36 @@ void Renderer::render(const Project& p, const Timeline& tl, double t, Frame& out
         else if (fit == "stretch") { sx = W / cw; sy = H / ch; }
         else if (fit == "none") sx = sy = 1;
         else sx = sy = std::min(W / cw, H / ch);
+        bool colorOps = !(c.type == ClipType::Text || c.type == ClipType::Color || c.type == ClipType::Shape);
+        Pipe pipe = buildPipe(c, p.dir, colorOps);
+        // background fill for this clip (blurred copy / colour) under it
+        if (!c.bgFill.empty() && (c.type == ClipType::Video || c.type == ClipType::Image)) {
+            if (c.bgFill == "color") {
+                uint32_t a = (uint32_t)(c.bgColor.a * s.opacity);
+                uint32_t col = (a << 24) | ((c.bgColor.r * a / 255) << 16) | ((c.bgColor.g * a / 255) << 8) | (c.bgColor.b * a / 255);
+                for (auto& px : out.px) {
+                    float ia = 1 - a / 255.f;
+                    uint32_t o = 0;
+                    for (int chn = 0; chn < 4; chn++) o |= (uint32_t)(((col >> (chn * 8)) & 255) + ((px >> (chn * 8)) & 255) * ia) << (chn * 8);
+                    px = o;
+                }
+            } else if (srcp) {
+                downscaleBox(*f, srcp->bgSmall, 48 + (int)(64 * (1 - std::clamp(c.bgBlur, 0.0, 1.0))));
+                boxBlurFrame(srcp->bgSmall, 1 + (int)(std::clamp(c.bgBlur, 0.0, 1.0) * 4), 2);
+                Blit Bb;
+                Bb.src = &srcp->bgSmall;
+                double cover = std::max(W / cw, H / ch) * 1.05;
+                Bb.dw = cw * cover * kx; Bb.dh = ch * cover * ky; Bb.cx = W / 2 * kx; Bb.cy = H / 2 * ky;
+                Bb.cosr = 1; Bb.sinr = 0; Bb.u0 = cl; Bb.u1 = 1 - cr; Bb.v0 = ct; Bb.v1 = 1 - cb;
+                Bb.wl = 0; Bb.wr = 1; Bb.wt = 0; Bb.wb = 1; Bb.opacity = (float)s.opacity;
+                Pipe bp = pipe; bp.mask = 0; bp.blend = 0; bp.chroma = false;
+                Bb.P = &bp;
+                pool.parallelFor(std::max(1, outH / 32), [&](int i) {
+                    int a = i * 32, b2 = std::min(outH, a + 32);
+                    blitRows(Bb, out, a, b2, 0, outW);
+                });
+            }
+        }
         Blit B;
         B.src = f;
         B.dw = cw * sx * s.scale * kx; B.dh = ch * sy * s.scale * ky;
@@ -440,8 +1002,7 @@ void Renderer::render(const Project& p, const Timeline& tl, double t, Frame& out
         boxes[c.id] = {B.cx, B.cy, B.dw, B.dh, s.rotation};
         if (B.wl >= B.wr || B.wt >= B.wb || B.dw < 0.5 || B.dh < 0.5) continue;
         B.opacity = (float)s.opacity;
-        B.cm = (c.type == ClipType::Text || c.type == ClipType::Color) ? ColorMat{{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}, {0, 0, 0}, true} : buildColor(c);
-        // bounding box of rotated rect
+        B.P = &pipe;
         double hx = B.dw / 2, hy = B.dh / 2;
         double ex = std::fabs(hx * B.cosr) + std::fabs(hy * B.sinr), ey = std::fabs(hx * B.sinr) + std::fabs(hy * B.cosr);
         int x0 = std::max(0, (int)std::floor(B.cx - ex - 1)), x1 = std::min(outW, (int)std::ceil(B.cx + ex + 1));

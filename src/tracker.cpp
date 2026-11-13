@@ -390,7 +390,7 @@ bool trackObject(const std::string& media, const std::vector<TrackAnchor>& ancho
     if (getenv("VEDIT_TRACK_RAW")) {  // diagnostics: unprocessed per-frame results
         outPts.clear();
         for (int i = 0; i < F.n; i++) {
-            TrackPoint tp; tp.t = F.timeOf(i);
+            TrackPoint tp; tp.t = F.t0 + i / F.fps;  // frame start time (rendered frames land exactly on samples)
             tp.cx = (float)(fused[i].b.cx / F.aw); tp.cy = (float)(fused[i].b.cy / F.ah);
             tp.w = (float)(fused[i].b.w / F.aw); tp.h = (float)(fused[i].b.h / F.ah); tp.conf = (float)std::max(0.0, fused[i].s);
             outPts.push_back(tp);
@@ -435,7 +435,7 @@ bool trackObject(const std::string& media, const std::vector<TrackAnchor>& ancho
     outPts.clear();
     for (int i = 0; i < n; i++) {
         TrackPoint tp;
-        tp.t = F.timeOf(i);
+        tp.t = F.t0 + i / F.fps;  // frame start time (rendered frames land exactly on samples)
         tp.cx = (float)(m[i].cx / F.aw); tp.cy = (float)(m[i].cy / F.ah);
         tp.w = (float)(m[i].w / F.aw); tp.h = (float)(m[i].h / F.ah);
         tp.conf = (float)std::max(0.0, fused[i].s);

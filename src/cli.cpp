@@ -3,6 +3,7 @@
 #include "audio.hpp"
 #include "subtitles.hpp"
 #include "tracker.hpp"
+#include "stabilize.hpp"
 #include <windows.h>
 #include <shellapi.h>
 #include <cstdio>
@@ -39,6 +40,10 @@ SPEECH (word-accurate, offline: whisper.cpp; first run: vedit setup-whisper [--m
   vedit transcribe <media> [--lang auto|ru|en] [--model turbo|small] [--json]   words with exact start/end
   vedit subtitles <p> [--words 1] [--style classic|yellow|box|neon|minimal] [--upper] [--position bottom|center|top]
                   [--anim pop|fade|none] [--clips c1,c2] [--lang ru]   one-word captions synced to speech (track SUB)
+EDITING EXTRAS (also as clip JSON fields / ops, see `vedit schema`)
+  vedit stabilize <p> <videoClip> [--strength 0.6]    analyse camera shake and smooth it
+  ops: freeze (at, duration), detach_audio, speed_preset (montage hero bullet jump flash_in flash_out),
+       marker (at, label), effect (effect, start, duration, intensity), shape (shape, start, duration, width, height, fill)
 TRACKING (VitTrack + re-detection + bidirectional anchors; first run: vedit setup-tracker)
   vedit track  <p> <videoClip> --at <s> --box x,y,w,h [--tracker objN]   track object (box in canvas px at time s);
                                     repeat with --tracker objN at another time to add a correction anchor
@@ -476,6 +481,23 @@ int main(int argc, char** argv) {
         for (auto& q : o->pts) { if (q.conf <= 0) lostN++; cs += q.conf; }
         printf("tracker %s: %zu frames, %zu anchor(s), mean confidence %.2f, uncertain frames %d, %.1fs\n", id.c_str(), o->pts.size(), o->anchors.size(),
                o->pts.empty() ? 0.0 : cs / o->pts.size(), lostN, nowSec() - t0);
+        return saveP(p);
+    }
+    if (cmd == "stabilize") {
+        if (!need(2, "stabilize <project> <videoClip> [--strength 0.6]   (0 turns it off)")) return 2;
+        if (!loadP(a.pos[0], p)) return 1;
+        Clip* c = p.findClip(a.pos[1]);
+        if (!c || c->type != ClipType::Video) return fail("not a video clip");
+        double st = a.num("--strength", 0.6);
+        if (st <= 0) { c->stabStrength = 0; c->stabData.clear(); printf("stabilisation off\n"); return saveP(p); }
+        std::vector<std::array<float, 3>> data;
+        double s0 = std::min(c->sourceAt(0), c->sourceAt(c->duration)), s1 = std::max(c->sourceAt(0), c->sourceAt(c->duration));
+        bool ok = analyzeShake(p.mediaPath(*c), std::max(0.0, s0 - 0.5), s1 + 0.5, data, [&](double f, const std::string& s) { fprintf(stderr, "\r%3d%% %s   ", (int)(f * 100), s.c_str()); return true; }, err);
+        fprintf(stderr, "\n");
+        if (!ok) return fail(err);
+        c = p.findClip(a.pos[1]);
+        c->stabData = data; c->stabStrength = st;
+        printf("stabilised %s (%zu frames analysed, strength %s)\n", c->id.c_str(), data.size(), fmtNum(st).c_str());
         return saveP(p);
     }
     if (cmd == "attach") {
