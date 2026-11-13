@@ -261,6 +261,10 @@ struct App {
     std::vector<std::string> clipboardTracks;
     std::string eyedropClip;  // chroma-key colour picking mode
     int leftContentH = 0;
+    // panel scrolling: real visible heights (measured while drawing), smooth wheel targets
+    int leftViewH = 0, propViewH = 0;
+    double leftTarget = 0, propTarget = 0, tlYTarget = 0;
+    int tlContentH = 0, tlViewH = 0;
     bool editSync = false;
 } A;
 
@@ -320,6 +324,22 @@ static void pruneEmptyTracks(Project& p) {
     for (int i = 0; i < (int)p.tracks.size(); i++)
         if (!p.tracks[i].clips.empty() || i == firstV || i == firstA) keep.push_back(std::move(p.tracks[i]));
     p.tracks = std::move(keep);
+}
+// ---------- panel scrolling ----------
+static int scrollMax(int content, int view) { return std::max(0, content - view); }
+static void wheelPanel(int& cur, double& target, int content, int view, int dz) {
+    target = std::clamp(target - dz * 0.6, 0.0, (double)scrollMax(content, view));
+    (void)cur;
+    SetTimer(A.hwnd, 6, 15, nullptr);  // animate towards the target (smooth scrolling)
+}
+// one animation step; true while still moving
+static bool stepPanel(int& cur, double target) {
+    double d = target - cur;
+    if (std::fabs(d) < 1) { cur = (int)std::lround(target); return false; }
+    int stepPx = (int)std::lround(d * 0.35);
+    if (stepPx == 0) stepPx = d > 0 ? 1 : -1;
+    cur += stepPx;
+    return true;
 }
 // discrete edit finished: push undo, autosave
 static void commit() {
@@ -459,8 +479,8 @@ static void loadProject(const std::string& path, bool isNew) {
     pruneEmptyTracks(A.proj);
     A.committed = A.proj.toJson().dump(0);
     A.undo.clear(); A.redo.clear();
-    A.leftScroll = 0; A.propScroll = 0;
-    A.selId.clear(); A.multi.clear(); A.playhead = 0; A.scrollT = 0; A.scrollY = 0;
+    A.leftScroll = 0; A.propScroll = 0; A.leftTarget = 0; A.propTarget = 0;
+    A.selId.clear(); A.multi.clear(); A.playhead = 0; A.scrollT = 0; A.scrollY = 0; A.tlYTarget = 0;
     A.savedMTime = fileMTime(A.proj.path);
     updateTitle();
     changed();
@@ -859,6 +879,24 @@ static void sectionTitle(int x, int& y, int w, const std::wstring& t) {
     y += S(6);
     A.g.text({x, y, x + w, y + S(20)}, t, A.fUIb, C::text);
     y += S(28);
+}
+static int textHeight(const std::wstring& t, HFONT f, int w) {
+    RECT m{0, 0, w, 0};
+    SelectObject(A.g.dc, f);
+    DrawTextW(A.g.dc, t.c_str(), (int)t.size(), &m, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    return m.bottom;
+}
+static std::wstring fitText(std::wstring t, HFONT f, int w, int maxH) {
+    if (textHeight(t, f, w) <= maxH) return t;
+    while (t.size() > 40 && textHeight(L"…" + t, f, w) > maxH) t.erase(0, std::max<size_t>(1, t.size() / 10));
+    return L"…" + t;
+}
+// draws wrapped text at y and advances y by its real height (+gap)
+static void textBlock(int x, int& y, int w, const std::wstring& t, HFONT f, uint32_t col, int maxH = 1 << 20, int gap = 8) {
+    std::wstring s = fitText(t, f, w, maxH);
+    int h = textHeight(s, f, w);
+    A.g.text({x, y, x + w, y + h}, s, f, col, DT_WORDBREAK);
+    y += h + S((float)gap);
 }
 static void hint(int x, int& y, int w, const std::wstring& t, int = 0) {
     // height adapts to the text (word-wrapped)
@@ -1445,6 +1483,33 @@ static void effectCard(RECT r, const std::string& kind, const std::string& value
     libItem(r, kind, value, label, [k, v](const MouseEv&) { applyEffect(k, v, A.selId); }, nullptr, tip);
 }
 
+// scrollbar: draws the thumb and makes it (and the track) draggable
+static void panelScrollbar(Region rg, RECT body, int right, int content, int& cur, double& target, const char* key) {
+    int viewH = body.bottom - body.top;
+    if (content <= viewH || viewH <= 0) return;
+    int th = std::max(S(30), viewH * viewH / content);
+    int maxS = scrollMax(content, viewH);
+    int sy = body.top + (viewH - th) * cur / std::max(1, maxS);
+    size_t id = hid(std::string("sb") + key);
+    bool hv = hovered(id) || (A.active && A.drag.mode == 9 && A.drag.mediaPath == key);
+    A.g.round({right - S(hv ? 7 : 5), sy, right - S(2), sy + th}, (float)S(2), hv ? C::text3 : C::panel4);
+    int* curP = &cur; double* tgtP = &target;
+    std::string k = key;
+    addHit(rg, {right - S(12), body.top, right, body.bottom}, id, [=](const MouseEv& e) {
+        if (e.type == EvDown) {
+            A.drag = {}; A.drag.mode = 9; A.drag.mediaPath = k;
+            // grab the thumb where clicked; clicking the track jumps the thumb under the mouse
+            A.drag.my = (e.y >= sy && e.y < sy + th) ? e.y - sy : th / 2;
+        }
+        if ((e.type == EvDown || e.type == EvDrag) && A.drag.mode == 9) {
+            double f = (double)(e.y - A.drag.my - body.top) / std::max(1, viewH - th);
+            *curP = (int)std::lround(std::clamp(f, 0.0, 1.0) * maxS);
+            *tgtP = *curP;
+            invalidate(1u << rg);
+        }
+        if (e.type == EvUp) A.drag = {};
+    }, LoadCursor(nullptr, IDC_ARROW), L"");
+}
 static void drawLeft() {
     A.g.fill(A.rc[RLeft], C::bg);
     RECT c = card(RLeft);
@@ -1462,7 +1527,7 @@ static void drawLeft() {
         HFONT lf = A.g.textW(LTABS[i].label, A.fTiny) > tr.right - tr.left - S(2) ? A.fMicro : A.fTiny;
         A.g.text({tr.left - S(4), tr.top + S(26), tr.right + S(4), tr.bottom - S(2)}, LTABS[i].label, lf, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP);
         int k = i;
-        addHit(RLeft, tr, id, [k](const MouseEv& e) { if (e.type == EvDown) { A.leftTab = k; A.leftScroll = 0; invalidate(1 << RLeft); } });
+        addHit(RLeft, tr, id, [k](const MouseEv& e) { if (e.type == EvDown) { A.leftTab = k; A.leftScroll = 0; A.leftTarget = 0; invalidate(1 << RLeft); } });
     }
     A.g.fill({c.left, ty + th + S(4), c.right, ty + th + S(5)}, C::border);
     RECT body{c.left, ty + th + S(5), c.right, c.bottom - S(4)};
@@ -1704,12 +1769,12 @@ static void drawLeft() {
     }
     A.leftContentH = y + A.leftScroll - y0 + S(20);
     A.g.pop();
-    int viewH = body.bottom - body.top;
-    if (A.leftContentH > viewH) {
-        int th2 = std::max(S(30), viewH * viewH / A.leftContentH);
-        int sy = body.top + (viewH - th2) * A.leftScroll / std::max(1, A.leftContentH - viewH);
-        A.g.round({c.right - S(5), sy, c.right - S(2), sy + th2}, (float)S(2), C::panel4);
+    A.leftViewH = body.bottom - body.top;
+    {   // content got shorter (other tab, fewer items): pull the scroll back instead of showing emptiness
+        int mx = scrollMax(A.leftContentH, A.leftViewH);
+        if (A.leftScroll > mx || A.leftTarget > mx) { A.leftScroll = std::min(A.leftScroll, mx); A.leftTarget = std::min(A.leftTarget, (double)mx); invalidate(1 << RLeft); }
     }
+    panelScrollbar(RLeft, body, c.right, A.leftContentH, A.leftScroll, A.leftTarget, "left");
 }
 
 // ======================= object tracking actions =======================
@@ -2298,7 +2363,7 @@ static void drawRight() {
             A.g.text(tr, lab, act ? tfb : tf, act ? C::text : (hovered(id) ? C::text : C::text2), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             if (act) A.g.round({tr.left + pad / 2, tr.bottom - S(3), tr.right - pad / 2, tr.bottom}, (float)S(1.5f), C::accent);
             std::string k = key;
-            addHit(R, tr, id, [k](const MouseEv& e) { if (e.type == EvDown) { A.rightTab = k; A.propScroll = 0; invalidate(1 << RRight); } });
+            addHit(R, tr, id, [k](const MouseEv& e) { if (e.type == EvDown) { A.rightTab = k; A.propScroll = 0; A.propTarget = 0; invalidate(1 << RRight); } });
             tx += tw + S(2);
         }
         y += S(32);
@@ -2340,14 +2405,16 @@ static void drawRight() {
         });
         y += S(34);
         hint(x, y, w, L"Для видео больше 1080p создаётся лёгкая копия 720p — превью не тормозит. Экспорт всегда из оригинала.", 34);
-        RECT tip{x, y, x + w, y + S(150)};
+        const wchar_t* howto = L"1. Импортируйте файлы слева.\n2. Перетащите их на таймлайн внизу.\n3. Щёлкните по клипу — здесь появятся его настройки.\n4. Переходы, фильтры и анимации — во вкладках слева.\n5. Нажмите «Экспорт» вверху справа.";
+        RECT m{0, 0, w - S(24), 0};  // the box grows with the wrapped text (narrow panel, large fonts)
+        SelectObject(A.g.dc, A.fSmall);
+        DrawTextW(A.g.dc, howto, -1, &m, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+        RECT tip{x, y, x + w, y + S(48) + m.bottom};
         A.g.round(tip, (float)S(10), C::panel2);
         int ty2 = y + S(12);
         A.g.text({x + S(12), ty2, x + w - S(12), ty2 + S(20)}, L"Как монтировать", A.fUIb, C::text); ty2 += S(24);
-        A.g.text({x + S(12), ty2, x + w - S(12), tip.bottom - S(8)},
-                 L"1. Импортируйте файлы слева.\n2. Перетащите их на таймлайн внизу.\n3. Щёлкните по клипу — здесь появятся его настройки.\n4. Переходы, фильтры и анимации — во вкладках слева.\n5. Нажмите «Экспорт» вверху справа.",
-                 A.fSmall, C::text2, DT_WORDBREAK);
-        y += S(162);
+        A.g.text({x + S(12), ty2, x + w - S(12), tip.bottom - S(4)}, howto, A.fSmall, C::text2, DT_WORDBREAK);
+        y = tip.bottom + S(12);
     } else {
         double lt = localT(*cl);
         std::string id = cl->id;
@@ -2771,14 +2838,14 @@ static void drawRight() {
         y += S(44);
     }
     if (!editShown) syncEdit(nullptr, {});
-    A.propContentH = (y + A.propScroll) - y0;
+    A.propContentH = (y + A.propScroll) - y0 + S(16);
     A.g.pop();
-    int viewH = body.bottom - body.top;
-    if (A.propContentH > viewH) {
-        int th = std::max(S(30), viewH * viewH / A.propContentH);
-        int ty = body.top + (viewH - th) * A.propScroll / std::max(1, A.propContentH - viewH);
-        A.g.round({c.right - S(5), ty, c.right - S(2), ty + th}, (float)S(2), C::panel4);
+    A.propViewH = body.bottom - body.top;
+    {
+        int mx = scrollMax(A.propContentH, A.propViewH);
+        if (A.propScroll > mx || A.propTarget > mx) { A.propScroll = std::min(A.propScroll, mx); A.propTarget = std::min(A.propTarget, (double)mx); invalidate(1 << RRight); }
     }
+    panelScrollbar(RRight, body, c.right, A.propContentH, A.propScroll, A.propTarget, "right");
 }
 
 // ======================= timeline =======================
@@ -3122,12 +3189,32 @@ static void drawTimelineContent() {
         A.g.text(dz, L"Перетащите сюда видео и фото из медиатеки", A.fUI, C::text2, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
     if (!rows.empty()) {
-        int total = rows.back().y + rows.back().h + A.scrollY - rows.front().y + S(12);
-        int viewH = body.bottom - body.top;
-        if (total > viewH) {
-            int th = std::max(S(24), viewH * viewH / total);
-            int sy = body.top + (viewH - th) * A.scrollY / std::max(1, total - viewH);
-            A.g.round({c.right - S(5), sy, c.right - S(2), sy + th}, (float)S(2), C::panel4);
+        A.tlContentH = rows.back().y + rows.back().h + A.scrollY - rows.front().y + S(12);
+        A.tlViewH = body.bottom - body.top;
+        int mx = scrollMax(A.tlContentH, A.tlViewH);
+        if (A.scrollY > mx) { A.scrollY = mx; A.tlYTarget = mx; }
+        panelScrollbar(RTimeline, {body.left, body.top, c.right, body.bottom}, c.right, A.tlContentH, A.scrollY, A.tlYTarget, "tlv");
+    }
+    {   // horizontal: where the view is within the project; drag to move along the timeline
+        double vis = (body.right - body.left) / A.pxPerSec;
+        double total = std::max(A.proj.duration() + vis * 0.3, A.scrollT + vis);
+        if (total > vis * 1.02) {
+            int bw = body.right - body.left;
+            int tw = std::max(S(40), (int)(bw * vis / total));
+            int tx = body.left + (int)((bw - tw) * A.scrollT / std::max(1e-9, total - vis));
+            RECT bar{body.left, c.bottom - S(9), body.right, c.bottom - S(1)};
+            size_t hidH = hid("tlh");
+            bool hv = hovered(hidH) || (A.active && A.drag.mode == 9 && A.drag.mediaPath == "tlh");
+            A.g.round({tx, bar.bottom - S(hv ? 7 : 5), tx + tw, bar.bottom - S(1)}, (float)S(2), hv ? C::text3 : C::panel4);
+            addHit(RTimeline, bar, hidH, [=](const MouseEv& e) {
+                if (e.type == EvDown) { A.drag = {}; A.drag.mode = 9; A.drag.mediaPath = "tlh"; A.drag.mx = (e.x >= tx && e.x < tx + tw) ? e.x - tx : tw / 2; }
+                if ((e.type == EvDown || e.type == EvDrag) && A.drag.mode == 9) {
+                    double f = (double)(e.x - A.drag.mx - body.left) / std::max(1, bw - tw);
+                    A.scrollT = std::clamp(f, 0.0, 1.0) * (total - vis);
+                    invalidate(1 << RTimeline);
+                }
+                if (e.type == EvUp) A.drag = {};
+            }, LoadCursor(nullptr, IDC_ARROW), L"");
         }
     }
     // marquee selection rectangle
@@ -3138,7 +3225,7 @@ static void drawTimelineContent() {
         A.g.round(mr, 2, C::accent, 0.9f, 1.0f);
         A.g.pop();
     }
-    RECT area{body.left, ruler.top, body.right, body.bottom};
+    RECT area{body.left, ruler.top, body.right - S(8), body.bottom - S(4)};  // leave the scrollbars to themselves
     addHit(RTimeline, area, hid("tlbody"), [ruler](const MouseEv& e) {
         if (e.type == EvDown) {
             A.drag = {};
@@ -3503,8 +3590,8 @@ static void drawSubPanel() {
     A.g.text({x, y, x + w, y + S(28)}, L"Автосубтитры", A.fTitle, C::text);
     if (!running) button(ROverlay, {r.right - S(52), y - S(2), r.right - S(20), y + S(30)}, L"", I::close, 2, [] { A.subPanel = false; invalidate(0xFF); }, "subx", L"Закрыть (Esc)");
     y += S(32);
-    A.g.text({x, y, x + w, y + S(36)}, L"Каждое слово появляется ровно в тот момент, когда его произносят. Распознавание работает офлайн на вашем компьютере.", A.fSmall, C::text3, DT_WORDBREAK);
-    y += S(46);
+    textBlock(x, y, w, L"Каждое слово появляется ровно в тот момент, когда его произносят. Распознавание работает офлайн на вашем компьютере.", A.fSmall, C::text3, 1 << 20, 12);
+
     if (running) {
         std::string stage; { std::lock_guard<std::mutex> lk(A.subMx); stage = A.subStage; }
         A.g.text({x, y, x + w, y + S(22)}, W(stage.empty() ? "Подготовка…" : stage), A.fUI, C::text2); y += S(32);
@@ -3524,7 +3611,7 @@ static void drawSubPanel() {
                  L"Нужно один раз скачать распознаватель речи whisper.cpp (~70 МБ) и языковую модель. Модель «Точная» лучше понимает русский, «Быстрая» в 3 раза быстрее.",
                  A.fSmall, C::text2, DT_WORDBREAK);
         y += S(100);
-        if (!A.subError.empty()) { A.g.text({x, y, x + w, y + S(36)}, W(A.subError), A.fSmall, C::danger, DT_WORDBREAK); y += S(40); }
+        if (!A.subError.empty()) textBlock(x, y, w, W(A.subError), A.fSmall, C::danger, S(60));
         int bw = (w - S(10)) / 2;
         button(ROverlay, {x, y, x + bw, y + S(40)}, L"Точная (≈550 МБ)", I::add, 1, [] { startInstall("turbo"); }, "instturbo", L"large-v3-turbo: лучшее качество, ~1× реального времени на CPU");
         button(ROverlay, {x + bw + S(10), y, x + w, y + S(40)}, L"Быстрая (≈470 МБ)", I::add, 0, [] { startInstall("small"); }, "instsmall", L"small: ~3× быстрее реального времени, чуть больше ошибок");
@@ -3555,7 +3642,7 @@ static void drawSubPanel() {
         chips(ROverlay, x + w / 2 + S(10), y, w / 2 - S(10), {{"all", L"Все клипы"}, {"selected", L"Выделенный"}}, A.subScope, [p](const std::string& v) { *p = v; invalidate(1 << ROverlay); }, "subscope");
     }
     y += S(44);
-    if (!A.subError.empty()) { A.g.text({x, y - S(6), x + w - S(190), y + S(34)}, W(A.subError), A.fSmall, C::danger, DT_WORDBREAK); }
+    if (!A.subError.empty()) { int ey = y - S(6); textBlock(x, ey, w - S(200), W(A.subError), A.fSmall, C::danger, S(44)); }
     button(ROverlay, {r.right - S(24) - S(190), y, r.right - S(24), y + S(38)}, L"Создать субтитры", I::font, 1, [] { startSubtitles(); }, "subgo",
            L"Старые автосубтитры будут заменены. Повторный запуск с другим стилем — мгновенно (кэш)");
 }
@@ -3587,6 +3674,13 @@ static void drawOverlay() {
         A.g.fill(A.rc[ROverlay], 0x000000, 0.6f);
         bool vidFmt0 = A.exFormat == "mp4" || A.exFormat == "mov" || A.exFormat == "mkv";
         int cw = S(480), ch = S(A.exporting || A.exDone ? 210 : 316 + (vidFmt0 ? 120 : 0) + (A.exFormat == "mov" || A.exFormat == "webm" ? 44 : 0));
+        std::wstring exMsg;
+        int exMsgH = 0;
+        if (A.exDone && !A.exporting) {
+            exMsg = fitText(W(A.exResult), A.fSmall, cw - S(48), S(200));
+            exMsgH = textHeight(exMsg, A.fSmall, cw - S(48));
+            ch += std::max(0, exMsgH - S(50));
+        }
         RECT r{(A.W - cw) / 2, (A.H - ch) / 2, (A.W + cw) / 2, (A.H + ch) / 2};
         addHit(ROverlay, A.rc[ROverlay], hid("ovbg"), [](const MouseEv&) {});
         A.g.round(r, (float)S(16), C::panel2);
@@ -3603,9 +3697,10 @@ static void drawOverlay() {
             button(ROverlay, {r.right - S(24) - S(120), y, r.right - S(24), y + S(34)}, L"Отмена", nullptr, 0, [] { A.exCancel = true; }, "excancel");
         } else if (A.exDone) {
             A.g.text({x, y, x + w, y + S(28)}, A.exOk ? L"Готово!" : L"Ошибка экспорта", A.fTitle, A.exOk ? C::accent : C::danger); y += S(40);
-            A.g.text({x, y, x + w, y + S(70)}, W(A.exResult), A.fSmall, C::text2, DT_WORDBREAK);
-            if (A.exOk && !A.exEncUsed.empty()) A.g.text({x, y + S(52), x + w, y + S(72)}, L"Кодек: " + W(A.exEncUsed) + L"  ·  " + W(encoderVendor(A.exEncUsed)), A.fSmall, C::text3);
-            y += S(96);
+            A.g.text({x, y, x + w, y + exMsgH}, exMsg, A.fSmall, A.exOk ? C::text2 : C::text, DT_WORDBREAK);
+            y += exMsgH + S(8);
+            if (A.exOk && !A.exEncUsed.empty()) A.g.text({x, y, x + w, y + S(20)}, L"Кодек: " + W(A.exEncUsed) + L"  ·  " + W(encoderVendor(A.exEncUsed)), A.fSmall, C::text3);
+            y += S(34);
             if (A.exOk) {
                 std::string res = A.exResult;
                 button(ROverlay, {x, y, x + S(170), y + S(34)}, L"Показать в папке", I::folder, 0, [res] {
@@ -3937,6 +4032,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case WM_TIMER:
             if (w == 1) checkExternalChange();
             if (w == 3 && nowSec() >= A.toast.until) { KillTimer(h, 3); A.toast.text.clear(); invalidate(1 << RCenter); }
+            if (w == 6) {  // smooth panel scrolling
+                bool a1 = stepPanel(A.leftScroll, A.leftTarget), a2 = stepPanel(A.propScroll, A.propTarget), a3 = stepPanel(A.scrollY, A.tlYTarget);
+                invalidate((a1 ? 1 << RLeft : 0) | (a2 ? 1 << RRight : 0) | (a3 ? 1 << RTimeline : 0));
+                if (!a1 && !a2 && !a3) KillTimer(h, 6);
+                return 0;
+            }
             if (w == 5) {
                 bool dragging = A.active && (A.drag.mode == 1 || A.drag.mode == 2 || A.drag.mode == 3 || A.drag.mode == 4 || A.drag.mode == 8);
                 if (!dragging) { KillTimer(h, 5); return 0; }
@@ -4143,18 +4244,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     int maxY = std::max(0, total - (int)(b.bottom - b.top));
                     // plain wheel: vertical when tracks overflow, otherwise horizontal; Shift: horizontal
                     if (shift || maxY == 0) A.scrollT = std::max(0.0, A.scrollT - dz / 120.0 * S(80) / A.pxPerSec);
-                    else A.scrollY = std::clamp(A.scrollY - dz / 2, 0, maxY);
+                    else { A.tlYTarget = std::clamp(A.tlYTarget - dz * 0.6, 0.0, (double)maxY); SetTimer(h, 6, 15, nullptr); }
                 }
                 invalidate(1 << RTimeline);
             } else if (r == RRight) {
-                RECT c = card(RRight);
-                int viewH = c.bottom - c.top - S(60);
-                A.propScroll = std::clamp(A.propScroll - dz / 2, 0, std::max(0, A.propContentH - viewH));
-                invalidate(1 << RRight);
+                wheelPanel(A.propScroll, A.propTarget, A.propContentH, A.propViewH, dz);
             } else if (r == RLeft) {
-                RECT lc = card(RLeft);
-                A.leftScroll = std::clamp(A.leftScroll - dz / 2, 0, std::max(0, A.leftContentH - (int)(lc.bottom - lc.top - S(70))));
-                invalidate(1 << RLeft);
+                wheelPanel(A.leftScroll, A.leftTarget, A.leftContentH, A.leftViewH, dz);
             }
             return 0;
         }
