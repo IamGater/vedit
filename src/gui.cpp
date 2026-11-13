@@ -254,7 +254,7 @@ struct App {
     std::function<void()> jobDone;  // runs on the UI thread when the modal background job finishes
     // timeline interaction
     struct Drag {
-        int mode = 0;  // 1 move, 2 trimL, 3 trimR, 4 scrub, 5 media-drop, 6 preview-move, 7 preview-scale
+        int mode = 0;  // 1 move, 2 trimL, 3 trimR, 4 scrub, 5 media-drop, 6 preview-move, 7 preview-scale, 10 effect-area move, 11 effect-area size
         std::string id; double t0 = 0, origStart = 0, origIn = 0, origDur = 0; int mx = 0, my = 0;
         int targetRow = -1; bool newTrack = false; double ghostStart = 0; bool moved = false;
         std::string mediaPath; double ox = 0, oy = 0, oscale = 1, odist = 1;
@@ -2215,6 +2215,73 @@ static void setAspect(const std::string& v) {
     commit();
 }
 
+// Area of a selected effect / filter strip on the preview: outline, drag inside to move, corner dot to resize.
+static void drawEffectArea(const RECT& pr, const RECT& prv) {
+    Clip* sc = sel();
+    if (!sc || sc->type != ClipType::Effect || sc->maskType.empty() || A.playing) return;
+    if (A.playhead < sc->start || A.playhead >= sc->end()) return;
+    int pw = pr.right - pr.left, ph = pr.bottom - pr.top;
+    double cx = pr.left + sc->maskX * pw, cy = pr.top + sc->maskY * ph;
+    double rad = sc->maskRot * 3.14159265358979 / 180.0, cs = std::cos(rad), sn = std::sin(rad);
+    double hw = sc->maskW * pw / 2, hh = sc->maskH * ph / 2;
+    auto P = [&](double lx, double ly) { return POINT{(LONG)std::lround(cx + lx * cs - ly * sn), (LONG)std::lround(cy + lx * sn + ly * cs)}; };
+    std::vector<std::vector<POINT>> lines;
+    const std::string& m = sc->maskType;
+    if (m == "rect") lines.push_back({P(-hw, -hh), P(hw, -hh), P(hw, hh), P(-hw, hh), P(-hw, -hh)});
+    else if (m == "circle") { std::vector<POINT> e; for (int i = 0; i <= 72; i++) { double a = i * 2 * 3.14159265358979 / 72; e.push_back(P(hw * std::cos(a), hh * std::sin(a))); } lines.push_back(e); }
+    else if (m == "band") { double L = pw + ph; lines.push_back({P(-L, -hh), P(L, -hh)}); lines.push_back({P(-L, hh), P(L, hh)}); }
+    else { double L = pw + ph; lines.push_back({P(-L, 0), P(L, 0)}); }
+    A.g.push(pr);
+    for (int pass = 0; pass < 2; pass++) {  // dark halo, then the accent line: visible on any picture
+        HPEN pen = CreatePen(PS_SOLID, pass ? std::max(1, S(1.5f)) : std::max(3, S(3.5f)), cref(pass ? C::accentHi : 0x000000));
+        HGDIOBJ op = SelectObject(A.g.dc, pen);
+        int obk = SetBkMode(A.g.dc, TRANSPARENT);
+        for (auto& l : lines) Polyline(A.g.dc, l.data(), (int)l.size());
+        SetBkMode(A.g.dc, obk);
+        SelectObject(A.g.dc, op); DeleteObject(pen);
+    }
+    POINT c0 = P(0, 0);
+    A.g.round({c0.x - S(6), c0.y - S(6), c0.x + S(6), c0.y + S(6)}, (float)S(6), C::accent);
+    POINT hd = m == "line" ? P(0, S(28)) : m == "band" ? P(0, hh) : P(hw, hh);
+    bool sizeable = m != "line";
+    if (sizeable) A.g.round({hd.x - S(6), hd.y - S(6), hd.x + S(6), hd.y + S(6)}, (float)S(6), 0xffffff);
+    A.g.pop();
+    std::string id = sc->id;
+    // move: inside the shape's bounding box (lines: around the centre dot)
+    RECT mb;
+    if (m == "line" || m == "band") mb = {c0.x - S(22), c0.y - S(22), c0.x + S(22), c0.y + S(22)};
+    else {
+        LONG l = LONG_MAX, t = LONG_MAX, r = LONG_MIN, b = LONG_MIN;
+        for (auto& p : lines[0]) { l = std::min(l, p.x); t = std::min(t, p.y); r = std::max(r, p.x); b = std::max(b, p.y); }
+        mb = {l, t, r, b};
+    }
+    RECT q; IntersectRect(&q, &mb, &prv);
+    addHit(RCenter, q, hid("fxarea_mv"), [id, pw, ph](const MouseEv& e) {
+        Clip* c = A.proj.findClip(id); if (!c) return;
+        if (e.type == EvDown) { A.drag = {}; A.drag.mode = 10; A.drag.id = id; A.drag.mx = e.x; A.drag.my = e.y; A.drag.ox = c->maskX; A.drag.oy = c->maskY; }
+        else if (e.type == EvDrag && A.drag.mode == 10) {
+            c->maskX = std::clamp(A.drag.ox + (double)(e.x - A.drag.mx) / pw, -0.2, 1.2);
+            c->maskY = std::clamp(A.drag.oy + (double)(e.y - A.drag.my) / ph, -0.2, 1.2);
+            changed((1 << RRight) | (1 << RCenter));
+        } else if (e.type == EvUp && A.drag.mode == 10) { A.drag = {}; commit(); }
+    }, LoadCursor(nullptr, IDC_SIZEALL), L"Область эффекта: тяните, чтобы переместить");
+    if (sizeable) {
+        RECT hr{hd.x - S(9), hd.y - S(9), hd.x + S(9), hd.y + S(9)};
+        IntersectRect(&q, &hr, &prv);
+        addHit(RCenter, q, hid("fxarea_sz"), [id, pw, ph, cx, cy, cs, sn](const MouseEv& e) {
+            Clip* c = A.proj.findClip(id); if (!c) return;
+            if (e.type == EvDown) { A.drag = {}; A.drag.mode = 11; A.drag.id = id; }
+            else if (e.type == EvDrag && A.drag.mode == 11) {
+                double dx = e.x - cx, dy = e.y - cy;
+                double lx = dx * cs + dy * sn, ly = -dx * sn + dy * cs;  // into the area's rotated frame
+                if (c->maskType != "band") c->maskW = std::clamp(2 * std::fabs(lx) / pw, 0.02, 1.5);
+                c->maskH = std::clamp(2 * std::fabs(ly) / ph, 0.02, 1.5);
+                changed((1 << RRight) | (1 << RCenter));
+            } else if (e.type == EvUp && A.drag.mode == 11) { A.drag = {}; commit(); }
+        }, LoadCursor(nullptr, IDC_SIZENWSE), L"Размер области");
+    }
+}
+
 static void drawCenter() {
     RECT c = card(RCenter);
     if (A.fullPreview) A.g.fill(A.rc[RCenter], 0x000000);
@@ -2429,6 +2496,7 @@ static void drawCenter() {
             commit();
         }
     }, LoadCursor(nullptr, IDC_SIZEALL), L"Щёлкните по объекту, чтобы выделить. Тяните — переместить, за угол — масштаб");
+    drawEffectArea(pr, prv);
 
     A.g.pop();  // viewport clip
     // view controls: safe zones, zoom, fullscreen (title row; in fullscreen: the transport bar)
@@ -2506,7 +2574,7 @@ static std::vector<std::pair<std::string, std::wstring>> tabsFor(const Clip& c) 
     switch (c.type) {
         case ClipType::Video: return {{"video", L"Видео"}, {"mask", L"Маска"}, {"color", L"Цвет"}, {"speed", L"Скорость"}, {"audio", L"Аудио"}, {"track", L"Трекинг"}, {"anim", L"Анимация"}};
         case ClipType::Image: return {{"video", L"Фото"}, {"mask", L"Маска"}, {"color", L"Цвет"}, {"anim", L"Анимация"}};
-        case ClipType::Effect: if (c.effect == "filter") return {{"color", L"Фильтр"}, {"effect", L"Сила"}}; return {{"effect", L"Эффект"}};
+        case ClipType::Effect: if (c.effect == "filter") return {{"color", L"Фильтр"}, {"effect", L"Сила"}, {"area", L"Область"}}; return {{"effect", L"Эффект"}, {"area", L"Область"}};
         case ClipType::Shape: return {{"shape", L"Фигура"}, {"video", L"Положение"}, {"anim", L"Анимация"}};
         case ClipType::Audio: return {{"audio", L"Аудио"}, {"speed", L"Скорость"}};
         case ClipType::Text: return {{"text", L"Текст"}, {"video", L"Положение"}, {"anim", L"Анимация"}};
@@ -2834,6 +2902,29 @@ static void drawRight() {
                     y += S(44);
                     hint(x, y, w, L"Любой другой клип (фото, стикер, видео): выделите его → вкладка «Положение» → «Привязка к объекту».", 34);
                 }
+            }
+        } else if (tab == "area") {
+            sectionTitle(x, y, w, L"Где действует");
+            y += chips(R, x, y, w, {{"", L"Весь кадр"}, {"rect", L"Прямоугольник"}, {"circle", L"Круг"}, {"band", L"Полоса"}, {"line", L"Половина"}}, cl->maskType,
+                       [C2](const std::string& v) {
+                           Clip* c = C2(); if (!c) return;
+                           if (c->maskType.empty() && !v.empty()) { c->maskX = c->maskY = 0.5; c->maskW = v == "band" ? 1.2 : 0.45; c->maskH = v == "band" ? 0.3 : 0.45; c->maskRot = 0; c->maskFeather = 0.04; }
+                           c->maskType = v; commit();
+                       }, "fxarea") + S(12);
+            if (cl->maskType.empty()) {
+                hint(x, y, w, L"Сейчас эффект действует на весь кадр. Выберите форму — и он останется только в этой области.", 34);
+            } else {
+                hint(x, y, w, L"Двигайте область мышью прямо на превью, белая точка в углу меняет размер.", 34);
+                auto ms = [&](const wchar_t* lab, double Clip::*f, double lo, double hi, int mode, double def) {
+                    slider(R, {x, y, x + w, y + S(40)}, lab, cl->*f, lo, hi, mode, def, [C2, f, liveOrCommit](double v, bool fin) { if (Clip* c = C2()) { c->*f = v; liveOrCommit(fin); } });
+                    y += S(44);
+                };
+                if (cl->maskType != "line") { ms(L"Ширина", &Clip::maskW, 0.02, 1.5, 1, 0.45); ms(L"Высота", &Clip::maskH, 0.02, 1.5, 1, 0.45); }
+                ms(L"Поворот", &Clip::maskRot, -180, 180, 3, 0);
+                ms(L"Мягкий край", &Clip::maskFeather, 0, 0.5, 1, 0.04);
+                if (cl->maskType == "rect") ms(L"Скругление", &Clip::maskRound, 0, 1, 1, 0);
+                toggle(R, {x, y, x + w, y + S(30)}, L"Снаружи области", cl->maskInvert, [C2](bool v) { if (Clip* c = C2()) { c->maskInvert = v; commit(); } });
+                y += S(40);
             }
         } else if (tab == "mask") {
             sectionTitle(x, y, w, L"Маска");

@@ -45,6 +45,8 @@ private:
     const Frame* shapeBitmap(const Clip& c, double k, int* nw, int* nh);
     const Frame* sourceFrame(Source* src, const Clip& c, double srcTime);
     void applyEffect(const Clip& c, double lt, double strength, Frame& out, const Timeline& tl, double t);
+    void applyEffectFull(const Clip& c, double lt, double strength, Frame& out, const Timeline& tl, double t);
+    Frame fxKeep;  // frame before a masked effect (reused buffer)
     std::vector<uint32_t> fxTmp;
     std::string fxDir;  // project folder (LUT paths of filter strips)
     std::map<std::string, std::unique_ptr<Source>> sources;

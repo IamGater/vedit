@@ -553,10 +553,9 @@ static inline float smoothstep(float e0, float e1, float x) {
     return t * t * (3 - 2 * t);
 }
 
-static inline float maskCoverage(const Pipe& P, float a, float b, float dw, float dh) {
+static inline float maskCoverageCS(const Pipe& P, float a, float b, float dw, float dh, float cs, float sn) {
     // point in layer pixels relative to the mask centre, rotated into mask space
     float px = (a - P.mx) * dw, py = (b - P.my) * dh;
-    float cs = std::cos(P.mrot), sn = std::sin(P.mrot);
     float qx = px * cs + py * sn, qy = -px * sn + py * cs;
     float hw = std::max(0.5f, P.mw * dw * 0.5f), hh = std::max(0.5f, P.mh * dh * 0.5f);
     float fe = std::max(1.f, P.mfeather * std::min(dw, dh));
@@ -567,6 +566,9 @@ static inline float maskCoverage(const Pipe& P, float a, float b, float dw, floa
     else sd = std::fabs(qy) - hh;
     float cov = 1 - smoothstep(-fe * 0.5f, fe * 0.5f, sd);
     return P.minv ? 1 - cov : cov;
+}
+static inline float maskCoverage(const Pipe& P, float a, float b, float dw, float dh) {
+    return maskCoverageCS(P, a, b, dw, dh, std::cos(P.mrot), std::sin(P.mrot));
 }
 
 static inline float blendCh(int mode, float d, float s) {  // d,s in 0..1
@@ -798,7 +800,39 @@ static bool beatPhase(const Timeline& tl, double T, double every, double& since,
     return true;
 }
 
+// Effect with an area mask: run it on the whole frame, then keep the effect only inside the mask
+// (canvas coordinates, same shapes and feathering as clip masks).
 void Renderer::applyEffect(const Clip& c, double lt, double strength, Frame& out, const Timeline& tl, double T) {
+    if (c.maskType.empty()) { applyEffectFull(c, lt, strength, out, tl, T); return; }
+    Pipe M;
+    M.mask = c.maskType == "rect" ? 1 : c.maskType == "circle" ? 2 : c.maskType == "line" ? 3 : c.maskType == "band" ? 4 : 0;
+    if (!M.mask) { applyEffectFull(c, lt, strength, out, tl, T); return; }
+    M.mx = (float)c.maskX; M.my = (float)c.maskY; M.mw = (float)c.maskW; M.mh = (float)c.maskH;
+    M.mrot = (float)(c.maskRot * 3.14159265358979 / 180.0); M.mfeather = (float)c.maskFeather; M.mround = (float)c.maskRound; M.minv = c.maskInvert;
+    fxKeep.w = out.w; fxKeep.h = out.h; fxKeep.px = out.px;  // reuses the buffer's capacity
+    applyEffectFull(c, lt, strength, out, tl, T);
+    int W = out.w, H = out.h;
+    float fw = (float)W, fh = (float)H;
+    float cs = std::cos(M.mrot), sn = std::sin(M.mrot);
+    pool.parallelFor(H, [&](int y) {
+        uint32_t* o = out.px.data() + (size_t)y * W;
+        const uint32_t* k = fxKeep.px.data() + (size_t)y * W;
+        float b = (y + 0.5f) / fh;
+        for (int x = 0; x < W; x++) {
+            float cov = maskCoverageCS(M, (x + 0.5f) / fw, b, fw, fh, cs, sn);
+            if (cov >= 0.999f) continue;
+            if (cov <= 0.001f) { o[x] = k[x]; continue; }
+            uint32_t p = o[x], q = k[x], r = 0;
+            for (int s = 0; s < 32; s += 8) {
+                float v = ((q >> s) & 255) + (((p >> s) & 255) - (float)((q >> s) & 255)) * cov;
+                r |= (uint32_t)std::clamp(v + 0.5f, 0.f, 255.f) << s;
+            }
+            o[x] = r;
+        }
+    });
+}
+
+void Renderer::applyEffectFull(const Clip& c, double lt, double strength, Frame& out, const Timeline& tl, double T) {
     int W = out.w, H = out.h;
     float I = (float)std::clamp(c.fxIntensity * strength, 0.0, 2.0);
     if (I <= 0.001f) return;

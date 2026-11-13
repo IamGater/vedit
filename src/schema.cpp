@@ -69,6 +69,8 @@ Tracks: "kind" video|audio, optional "muted", "hidden". Clips on one track must 
  lut       "looks/teal.cube"  lut_mix 1     3D LUT (.cube)
  stabilize {"strength":0.6}   data is filled by `vedit stabilize p.json <clip>` (analysis, needs the clip)
 ### effect clips ("type":"effect") — adjustment layer: processes everything on tracks BELOW it
+ mask      same object as above, but x,y,w,h are fractions of the CANVAS: the effect (or filter strip)
+           applies only inside that area, e.g. blur a licence plate, invert a circle; invert = outside
  effect    shake | zoom_pulse | blur | rgb_split | glitch | vhs | flash | pixelate | letterbox | invert
            | grain | vignette | mirror        intensity 0.5 (0..1.5)   fx_speed 1
            beat_sync true = hit on the music's beats (audio-track clips; else video sound), beat_every 1|2|4|0.5
