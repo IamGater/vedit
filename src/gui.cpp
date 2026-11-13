@@ -6,6 +6,7 @@
 #include "tracker.hpp"
 #include "stabilize.hpp"
 #include "transcode.hpp"
+#include "beats.hpp"
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
@@ -282,9 +283,27 @@ static void requestRender() {
     A.rcv.notify_one();
 }
 // live change (during drags): refresh preview, no undo entry yet
+static std::atomic<bool> gBeatBusy{false};
+static std::atomic<double> gBeatProg{0};
+static void queueBeatAnalysis(const Project& p) {
+    if (gBeatBusy) return;
+    auto miss = missingBeats(p);
+    if (miss.empty()) return;
+    gBeatBusy = true; gBeatProg = 0;
+    std::thread([miss] {
+        mediaInit();
+        for (size_t i = 0; i < miss.size(); i++) {
+            std::shared_ptr<const BeatInfo> b; std::string e;
+            size_t n = miss.size();
+            analyzeBeats(miss[i], b, [i, n](double f) { gBeatProg = (i + f) / n; PostMessageW(A.hwnd, WM_APP + 6, 0, 0); return true; }, e);
+        }
+        gBeatBusy = false;
+        PostMessageW(A.hwnd, WM_APP + 9, 0, 0);
+    }).detach();
+}
 static unsigned gProjGen = 0;                 // bumps on every project change (timeline cache key)
 static std::atomic<unsigned> gMediaGen{0};     // bumps when thumbnails / waveforms arrive
-static void changed(unsigned mask = 0xFF) { gProjGen++; publishSnapshot(); requestRender(); invalidate(mask); }
+static void changed(unsigned mask = 0xFF) { gProjGen++; publishSnapshot(); requestRender(); invalidate(mask); queueBeatAnalysis(A.proj); }
 static void saveNow() {
     if (A.proj.path.empty()) return;
     if (A.proj.save()) A.savedMTime = fileMTime(A.proj.path);
@@ -642,6 +661,19 @@ static void drawWave(const Clip& cl, const std::string& path, RECT band, uint32_
         else A.g.fill({x, mid - a, x + 1, mid}, wc, 0.85f);
     }
 }
+static void drawBeatTicks(const Clip& cl, const std::string& path, RECT band) {
+    auto bi = cachedBeats(path);
+    if (!bi || cl.freeze) return;
+    double s0 = std::min(cl.sourceAt(0), cl.sourceAt(cl.duration)), s1 = std::max(cl.sourceAt(0), cl.sourceAt(cl.duration));
+    for (size_t i = 0; i < bi->t.size(); i++) {
+        double b = bi->t[i];
+        if (b < s0 || b > s1) continue;
+        int x = band.left + (int)std::lround(cl.localOf(b) * A.pxPerSec);
+        if (x < A.g.clip.left || x >= A.g.clip.right) continue;
+        int hgt = (int)((band.bottom - band.top) * (0.35f + 0.65f * bi->strength[i]));
+        A.g.fill({x, band.bottom - hgt, x + 1, band.bottom}, 0xffd60a, 0.75f);
+    }
+}
 static void drawClipMedia(const Clip& cl, RECT cr, int rowH, bool off) {
     std::string path = cl.src.empty() ? std::string() : A.proj.mediaPath(cl);
     if ((cl.type == ClipType::Video || cl.type == ClipType::Image) && rowH > S(40)) {
@@ -670,11 +702,13 @@ static void drawClipMedia(const Clip& cl, RECT cr, int rowH, bool off) {
             RECT band{cr.left, cr.bottom - waveH, cr.right, cr.bottom};
             A.g.fill(band, 0x0b2a30, 1);
             drawWave(cl, path, band, cl.mute ? C::text3 : 0x4fd8e8, false);
+            drawBeatTicks(cl, path, band);
         }
         if (off) A.g.fill(cr, C::panel, 0.55f);
     } else if (cl.type == ClipType::Audio || (cl.type == ClipType::Video && rowH <= S(40))) {
         RECT band{cr.left, cr.top + S(10), cr.right, cr.bottom - S(2)};
         drawWave(cl, path, band, mix(cl.type == ClipType::Audio ? C::cAudio : C::cVideo, 0xffffff, 0.35f), true);
+        drawBeatTicks(cl, path, band);
     }
 }
 
@@ -849,7 +883,13 @@ static std::wstring clipName(const Clip& c) {
         auto it = names.find(c.filter);
         return L"Фильтр: " + (c.filter.empty() ? std::wstring(L"цвет") : it != names.end() ? it->second : W(c.filter));
     }
-    if (c.type == ClipType::Effect) return L"Эффект: " + W(c.effect);
+    if (c.type == ClipType::Effect) {
+        static const std::map<std::string, std::wstring> fx{{"shake", L"Тряска"}, {"zoom_pulse", L"Зум-удар"}, {"glitch", L"Глитч"}, {"rgb_split", L"RGB-сдвиг"},
+            {"vhs", L"VHS"}, {"flash", L"Вспышка"}, {"blur", L"Размытие"}, {"pixelate", L"Пиксели"}, {"letterbox", L"Кинорамка"}, {"grain", L"Зерно"},
+            {"vignette", L"Виньетка"}, {"invert", L"Негатив"}, {"mirror", L"Зеркало"}};
+        auto it = fx.find(c.effect);
+        return (c.beatSync ? L"♪ " : L"") + std::wstring(L"Эффект: ") + (it != fx.end() ? it->second : W(c.effect));
+    }
     if (c.type == ClipType::Shape) return L"Фигура: " + W(c.shape);
     return W(fileName(c.src));
 }
@@ -1294,6 +1334,7 @@ static void drawTop() {
     A.g.text({nr.left, r.top, nr.right, cy + S(2)}, name, A.fUIb, C::text, DT_CENTER | DT_BOTTOM | DT_SINGLELINE);
     std::wstring sub = L"Сохраняется автоматически";
     bool pxb; { std::lock_guard<std::mutex> lk(A.pxMx); pxb = A.pxBusy; if (pxb) sub = L"Прокси для плавного превью: " + W(A.pxName) + L"  " + std::to_wstring((int)(A.pxProg.load() * 100)) + L"%"; }
+    if (!pxb && gBeatBusy) { pxb = true; sub = L"Анализ ритма музыки…  " + std::to_wstring((int)(gBeatProg.load() * 100)) + L"%"; }
     A.g.text({nr.left, cy + S(2), nr.right, r.bottom - S(4)}, sub, A.fSmall, pxb ? C::accentHi : C::text3, DT_CENTER | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
     int rx = A.W - S(14);
     RECT ex{rx - S(118), cy - S(16), rx, cy + S(16)};
@@ -2574,8 +2615,24 @@ static void drawRight() {
             y += chips(R, x, y, w, {{"shake", L"Тряска"}, {"zoom_pulse", L"Зум-удар"}, {"glitch", L"Глитч"}, {"rgb_split", L"RGB-сдвиг"}, {"vhs", L"VHS"}, {"flash", L"Вспышка"}, {"blur", L"Размытие"}, {"pixelate", L"Пиксели"}, {"letterbox", L"Кинорамка"}, {"grain", L"Зерно"}, {"vignette", L"Виньетка"}, {"invert", L"Негатив"}, {"mirror", L"Зеркало"}}, cl->effect,
                        [C2](const std::string& v) { if (Clip* c = C2()) { c->effect = v; commit(); } }, "fxk") + S(12);
             slider(R, {x, y, x + w, y + S(40)}, L"Сила", cl->fxIntensity, 0, 1.5, 1, 0.5, [C2, liveOrCommit](double v, bool f) { if (Clip* c = C2()) { c->fxIntensity = v; liveOrCommit(f); } }); y += S(44);
-            slider(R, {x, y, x + w, y + S(40)}, L"Скорость", cl->fxSpeed, 0.1, 4, 4, 1, [C2, liveOrCommit](double v, bool f) { if (Clip* c = C2()) { c->fxSpeed = v; liveOrCommit(f); } }); y += S(48);
-            hint(x, y, w, L"Эффект действует на все клипы под ним на таймлайне. Растяните или сдвиньте клип эффекта, чтобы выбрать время.", 34);
+            if (!cl->beatSync) { slider(R, {x, y, x + w, y + S(40)}, L"Скорость", cl->fxSpeed, 0.1, 4, 4, 1, [C2, liveOrCommit](double v, bool f) { if (Clip* c = C2()) { c->fxSpeed = v; liveOrCommit(f); } }); y += S(48); }
+            A.g.fill({x, y, x + w, y + 1}, C::border); y += S(8);
+            toggle(R, {x, y, x + w, y + S(30)}, L"В ритм музыки", cl->beatSync, [C2](bool v) { if (Clip* c = C2()) { c->beatSync = v; commit(); } });
+            y += S(36);
+            if (cl->beatSync) {
+                y += chips(R, x, y, w, {{"1", L"Каждый бит"}, {"2", L"Через бит"}, {"4", L"Раз в такт"}, {"0.5", L"Дважды за бит"}}, fmtNum(cl->beatEvery),
+                           [C2](const std::string& v) { if (Clip* c = C2()) { c->beatEvery = atof(v.c_str()); commit(); } }, "beatev") + S(10);
+                auto srcs = beatSources(A.proj);
+                std::wstring st;
+                if (srcs.empty()) st = L"Добавьте музыку на аудиодорожку — эффект будет срабатывать на её битах.";
+                else if (gBeatBusy) st = L"Анализ ритма…";
+                else {
+                    auto bi = cachedBeats(srcs.front());
+                    st = bi ? L"Музыка: " + W(fileName(srcs.front())) + L" · " + std::to_wstring((int)std::lround(bi->bpm)) + L" BPM" : L"Ритм ещё не найден";
+                }
+                hint(x, y, w, st, 18);
+            }
+            hint(x, y, w, cl->beatSync ? L"Эффект срабатывает на ударах музыки (жёлтые отметки на звуковой дорожке)." : L"Эффект действует на все клипы под ним на таймлайне. Растяните или сдвиньте клип эффекта, чтобы выбрать время.", 34);
             fades();
         } else if (tab == "audio") {
             sectionTitle(x, y, w, L"Громкость");
@@ -3907,6 +3964,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case WM_APP + 6:  // proxy progress / done
             if (w == 1) { requestRender(); }
             invalidate(1 << RTop);
+            return 0;
+        case WM_APP + 9:  // music beats analysed: rebuild the timeline with them
+            changed(0xFF);
             return 0;
         case WM_APP + 8: {  // folder picked (from the STA dialog thread)
             std::unique_ptr<std::string> path((std::string*)l);

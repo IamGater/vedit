@@ -1,6 +1,7 @@
 #include "export.hpp"
 #include "audio.hpp"
 #include "transcode.hpp"
+#include "beats.hpp"
 #include <windows.h>
 #include <thread>
 #include <mutex>
@@ -16,6 +17,7 @@ static std::string q(const std::string& s) { return "\"" + s + "\""; }
 bool renderStill(const Project& p, double t, int w, int h, Frame& out) {
     if (w <= 0) w = p.settings.width;
     if (h <= 0) h = (int)std::lround((double)w * p.settings.height / p.settings.width);
+    ensureBeats(p);
     Renderer r(std::max(w, 640), std::max(h, 360));
     Timeline tl = Timeline::build(p);
     r.render(p, tl, t, out, w, h);
@@ -50,6 +52,7 @@ bool renderContactSheet(const Project& p, const std::vector<double>& times, int 
     int rows = ((int)times.size() + cols - 1) / cols, gap = 4;
     out.w = cols * thumbW + (cols + 1) * gap; out.h = rows * thumbH + (rows + 1) * gap;
     out.px.assign((size_t)out.w * out.h, 0xFF202020u);
+    ensureBeats(p);
     Renderer r(thumbW * 2, thumbH * 2);
     Timeline tl = Timeline::build(p);
     Frame f;
@@ -92,6 +95,7 @@ static bool exportOnce(const Project& p, const ExportOptions& o, const std::stri
 bool exportProject(const Project& p, const ExportOptions& o, const std::function<bool(double)>& progress, std::string& err) {
     std::string ext = extLower(o.out);
     bool audioOnly = ext == "mp3" || ext == "wav" || ext == "m4a" || ext == "aac" || ext == "flac" || ext == "ogg";
+    ensureBeats(p);  // beat-synced effects need the music analysed (cached after the first time)
     std::string enc;
     if (!audioOnly && ext != "gif") { enc = resolveEncoder(o, err); if (enc.empty()) return false; }
     if (exportOnce(p, o, enc, progress, err)) { o.usedEncoder = ext == "gif" ? "gif" : enc; return true; }

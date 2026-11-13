@@ -1,5 +1,6 @@
 #include "project.hpp"
 #include "media.hpp"
+#include "beats.hpp"
 #include <algorithm>
 #include <cmath>
 #include <set>
@@ -63,6 +64,17 @@ double Clip::sourceAt(double lt) const {
     };
     if (!reverse) return in + integral(lt) + over * (speedCurve.animated() ? std::max(0.01, speedCurve.at(duration)) : speed);
     return std::max(in, in + integral(duration) - integral(lt) - 1e-4 - over * speed);
+}
+double Clip::localOf(double src) const {
+    if (freeze) return 0;
+    double a = sourceAt(0), b = sourceAt(duration);
+    bool up = b >= a;
+    double lo = 0, hi = duration;
+    for (int k = 0; k < 40; k++) {
+        double m = (lo + hi) / 2;
+        if ((sourceAt(m) < src) == up) lo = m; else hi = m;
+    }
+    return (lo + hi) / 2;
 }
 bool isVisual(ClipType t) { return t != ClipType::Audio; }
 ClipType guessTypeFromPath(const std::string& path) {
@@ -221,6 +233,7 @@ bool clipFromJson(const Json& j, Clip& c, std::string& err) {
     }
     c.effect = j.get("effect", c.effect.c_str());
     c.fxIntensity = j.get("intensity", c.fxIntensity); c.fxSpeed = j.get("fx_speed", c.fxSpeed);
+    c.beatSync = j.getBool("beat_sync", c.beatSync); c.beatEvery = j.get("beat_every", c.beatEvery);
     c.shape = j.get("shape", c.shape.c_str());
     c.shapeW = j.get("width", c.shapeW); c.shapeH = j.get("height", c.shapeH);
     if (j.has("follow")) {
@@ -265,6 +278,7 @@ bool clipFromJson(const Json& j, Clip& c, std::string& err) {
     c.camZoom = std::clamp(c.camZoom, 0.1, 20.0);
     c.lutMix = std::clamp(c.lutMix, 0.0, 1.0);
     c.fxIntensity = std::clamp(c.fxIntensity, 0.0, 2.0); c.fxSpeed = std::clamp(c.fxSpeed, 0.05, 20.0);
+    c.beatEvery = c.beatEvery < 0.75 ? 0.5 : c.beatEvery < 1.5 ? 1 : c.beatEvery < 3 ? 2 : 4;
     c.maskFeather = std::clamp(c.maskFeather, 0.0, 1.0);
     for (auto& k : c.speedCurve.keys) k.v = std::clamp(k.v, 0.01, 100.0);
     return true;
@@ -350,7 +364,10 @@ Json clipToJson(const Clip& c) {
         s["data"] = d;
         j["stabilize"] = s;
     }
-    if (c.type == ClipType::Effect) { j["effect"] = c.effect; j["intensity"] = c.fxIntensity; if (c.fxSpeed != 1) j["fx_speed"] = c.fxSpeed; }
+    if (c.type == ClipType::Effect) {
+        j["effect"] = c.effect; j["intensity"] = c.fxIntensity; if (c.fxSpeed != 1) j["fx_speed"] = c.fxSpeed;
+        if (c.beatSync) { j["beat_sync"] = true; if (c.beatEvery != 1) j["beat_every"] = c.beatEvery; }
+    }
     if (c.type == ClipType::Shape) { j["shape"] = c.shape; j["width"] = c.shapeW; j["height"] = c.shapeH; j["fill"] = colorToHex(c.fill);
         if (c.strokeWidth > 0) { j["stroke"] = colorToHex(c.stroke); j["stroke_width"] = c.strokeWidth; } }
     if (!c.followTrack.empty()) {
@@ -718,6 +735,26 @@ Timeline Timeline::build(const Project& p) {
             if (!tr.hidden && isVisual(L.clip->type) && !tr.audio) tl.visual.push_back(L);
             if (!tr.muted && L.clip->hasAudio()) tl.audio.push_back(L);
         }
+    }
+    // music beats for beat-synced effects (cached analysis only; see beats.hpp)
+    if (projectUsesBeats(p)) {
+        std::vector<std::string> srcs = beatSources(p);
+        double per = 0; int perN = 0;
+        for (auto& t : p.tracks) for (auto& c : t.clips) {
+            if (c.src.empty() || c.freeze || c.mute) continue;
+            std::string mp = p.mediaPath(c);
+            if (std::find(srcs.begin(), srcs.end(), mp) == srcs.end()) continue;
+            auto bi = cachedBeats(mp);
+            if (!bi) continue;
+            double s0 = std::min(c.sourceAt(0), c.sourceAt(c.duration)), s1 = std::max(c.sourceAt(0), c.sourceAt(c.duration));
+            for (double b : bi->t) if (b >= s0 && b <= s1) tl.beats.push_back(c.start + c.localOf(b));
+            if (bi->bpm > 0) { per += 60.0 / bi->bpm / std::max(0.01, c.speedAt(0)); perN++; }
+        }
+        std::sort(tl.beats.begin(), tl.beats.end());
+        std::vector<double> u;  // two sources on the same beat: keep one
+        for (double b : tl.beats) if (u.empty() || b - u.back() > 0.08) u.push_back(b);
+        tl.beats.swap(u);
+        if (perN) tl.beatPeriod = per / perN;
     }
     // attachments: link layers to the layers that show the tracked object (vectors are final now)
     for (auto& L : tl.visual) {

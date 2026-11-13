@@ -44,7 +44,7 @@ private:
     const Frame* textBitmap(const Project& p, const Clip& c, double k, double reveal, int* nw, int* nh);
     const Frame* shapeBitmap(const Clip& c, double k, int* nw, int* nh);
     const Frame* sourceFrame(Source* src, const Clip& c, double srcTime);
-    void applyEffect(const Clip& c, double lt, double strength, Frame& out);
+    void applyEffect(const Clip& c, double lt, double strength, Frame& out, const Timeline& tl, double t);
     std::vector<uint32_t> fxTmp;
     std::string fxDir;  // project folder (LUT paths of filter strips)
     std::map<std::string, std::unique_ptr<Source>> sources;

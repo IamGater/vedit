@@ -23,6 +23,9 @@ Run `vedit schema` for the complete format + operation reference (always up to d
 
 Any input format ffmpeg reads is fine: MKV/WebM/AV1/ProRes etc. that Windows can't decode are converted once
 to a cached H.264 copy automatically (`vedit add`, `render`, `frame`, or explicitly `vedit prepare p.json`).
+Music sync: `vedit beats song.mp3 --json` gives the tempo and every beat (time, strength 0..1) — cut clips
+on beats; effect clips with `"beat_sync": true` (zoom_pulse, flash, shake, glitch, ...) hit on the beats.
+
 Picture/editing fields (masks, chroma key, blend, colour, LUT, flips, freeze, reverse, speed ramps, effect
 and shape clips, markers) are listed in `vedit schema` under "Editing & picture fields".
 

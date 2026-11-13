@@ -102,6 +102,8 @@ struct Clip {
     // ---- effect clip (adjustment layer: processes everything below it) ----
     std::string effect;      // shake zoom_pulse blur glitch rgb_split flash vhs pixelate letterbox invert grain vignette mirror
     double fxIntensity = 0.5, fxSpeed = 1;
+    bool beatSync = false;   // pulse on the music's beats instead of a fixed rate
+    double beatEvery = 1;    // 1 = every beat, 2 = every 2nd, 4 = once a bar, 0.5 = twice per beat
     // ---- shape clip ----
     std::string shape;       // rect circle ring triangle star heart arrow line check cross bubble
     double shapeW = 300, shapeH = 300;
@@ -109,6 +111,8 @@ struct Clip {
     double end() const { return start + duration; }
     // source time at local timeline time lt (handles speed curves, reverse and freeze)
     double sourceAt(double lt) const;
+    // inverse of sourceAt: local timeline time showing source time src (clamped to the clip)
+    double localOf(double src) const;
     double sourceSpan() const { return std::fabs(sourceAt(duration) - sourceAt(0)); }
     double speedAt(double lt) const { return speedCurve.animated() ? std::max(0.01, speedCurve.at(lt)) : speed; }
     bool hasAudio() const { return (type == ClipType::Video || type == ClipType::Audio) && !mute; }
@@ -193,6 +197,8 @@ struct Timeline {
     std::vector<Layer> visual;  // in draw order (bottom first)
     std::vector<Layer> audio;
     double duration = 0;
+    std::vector<double> beats;  // music beats on the timeline (seconds), when beat-synced effects exist
+    double beatPeriod = 0.5;
     static Timeline build(const Project& p);
     static LayerState eval(const Layer& l, double t, int depth = 0);
 };

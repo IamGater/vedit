@@ -5,6 +5,7 @@
 #include "tracker.hpp"
 #include "stabilize.hpp"
 #include "transcode.hpp"
+#include "beats.hpp"
 #include <windows.h>
 #include <shellapi.h>
 #include <shlwapi.h>
@@ -39,6 +40,7 @@ LOOK
   vedit probe <media...>                       duration, size, fps, audio
   vedit scenes <media> [--threshold 0.3]       scene-change timestamps (needs ffmpeg)
   vedit silence <media> [--noise -35] [--min 0.5]   silent ranges (needs ffmpeg)
+  vedit beats <music> [--json]                 tempo + beat times (cut on the beat; effects with beat_sync use them)
 SPEECH (word-accurate, offline: whisper.cpp; first run: vedit setup-whisper [--model turbo|small])
   vedit transcribe <media> [--lang auto|ru|en] [--model turbo|small] [--json]   words with exact start/end
   vedit subtitles <p> [--words 1] [--style classic|yellow|box|neon|minimal] [--upper] [--position bottom|center|top]
@@ -162,6 +164,8 @@ static std::string clipLine(const Project& p, const Clip& c) {
         s += "  \"" + t + "\"";
     }
     else if (c.type == ClipType::Color) s += "  " + colorToHex(c.fill);
+    else if (c.type == ClipType::Effect) { s += "  effect=" + c.effect + (c.effect == "filter" ? " filter=" + c.filter : "") + (c.beatSync ? " beat_sync" : ""); }
+    else if (c.type == ClipType::Shape) s += "  shape=" + c.shape;
     else {
         s += "  " + c.src;
         if (c.type != ClipType::Image) s += " in=" + fmtNum(c.in);
@@ -374,6 +378,22 @@ int main(int argc, char** argv) {
         return w.empty() ? 0 : 3;
     }
 
+    if (cmd == "beats") {
+        if (!need(1, "beats <music> [--json]")) return 2;
+        std::shared_ptr<const BeatInfo> b;
+        if (!analyzeBeats(absPath(a.pos[0]), b, nullptr, err)) return fail(err);
+        if (a.has("--json")) {
+            Json j = Json::object(); j["bpm"] = std::round(b->bpm * 10) / 10;
+            Json arr = Json::array();
+            for (size_t i = 0; i < b->t.size(); i++) { Json e = Json::array(); e.push(std::round(b->t[i] * 1000) / 1000); e.push(std::round(b->strength[i] * 100) / 100); arr.push(e); }
+            j["beats"] = arr;
+            printf("%s\n", j.dump(2).c_str());
+        } else {
+            printf("tempo %.1f BPM, %zu beats (time strength)\n", b->bpm, b->t.size());
+            for (size_t i = 0; i < b->t.size(); i++) printf("%8.3f %.2f\n", b->t[i], b->strength[i]);
+        }
+        return 0;
+    }
     if (cmd == "encoders") {
         printf("ffmpeg: %s\n", findTool("ffmpeg").empty() ? "NOT FOUND" : findTool("ffmpeg").c_str());
         for (const char* c : {"h264", "hevc", "av1"}) {

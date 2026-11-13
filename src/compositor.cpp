@@ -772,10 +772,40 @@ static void sampleCanvas(const std::vector<uint32_t>& src, int W, int H, float x
     out = v;
 }
 
-void Renderer::applyEffect(const Clip& c, double lt, double strength, Frame& out) {
+// Where timeline time T sits relative to the music: time since the last (selected) beat, the beat
+// interval and the beat index. every: 1 each beat, 2/4 every 2nd/4th, 0.5 also on the off-beats.
+static bool beatPhase(const Timeline& tl, double T, double every, double& since, double& interval, long long& idx) {
+    const auto& B = tl.beats;
+    if (B.empty()) return false;
+    long long i = (long long)(std::upper_bound(B.begin(), B.end(), T) - B.begin()) - 1;
+    double per = tl.beatPeriod > 0.05 ? tl.beatPeriod : 0.5;
+    if (i < 0) { since = T - (B[0] - per * std::max(1.0, every)); interval = per * std::max(1.0, every); idx = -1; return since >= 0; }
+    if (every >= 2) {
+        long long k = (long long)every;
+        long long j = i - (i % k);
+        double next = j + k < (long long)B.size() ? B[(size_t)(j + k)] : B[(size_t)j] + per * k;
+        since = T - B[(size_t)j]; interval = next - B[(size_t)j]; idx = j / k;
+        return true;
+    }
+    double next = i + 1 < (long long)B.size() ? B[(size_t)i + 1] : B[(size_t)i] + per;
+    since = T - B[(size_t)i]; interval = next - B[(size_t)i]; idx = i;
+    if (every < 1) {  // off-beats too
+        double half = interval / 2;
+        idx = i * 2;
+        if (since >= half) { since -= half; idx++; }
+        interval = half;
+    }
+    return true;
+}
+
+void Renderer::applyEffect(const Clip& c, double lt, double strength, Frame& out, const Timeline& tl, double T) {
     int W = out.w, H = out.h;
     float I = (float)std::clamp(c.fxIntensity * strength, 0.0, 2.0);
     if (I <= 0.001f) return;
+    // beat sync: env = 1 on the beat, decays within a fraction of the interval
+    double bSince = 0, bInt = 0.5; long long bIdx = 0;
+    bool beat = c.beatSync && c.effect != "filter" && beatPhase(tl, T, c.beatEvery, bSince, bInt, bIdx);
+    float env = beat ? (float)std::exp(-bSince / std::max(0.04, 0.2 * std::min(bInt, 1.0))) : 1.f;
     if (c.effect == "filter") {  // filter / colour strip: grade everything below it, mixed by intensity
         Pipe P = buildPipe(c, fxDir, true);
         if (!P.any()) return;
@@ -810,12 +840,15 @@ void Renderer::applyEffect(const Clip& c, double lt, double strength, Frame& out
             }
         });
     };
+    if (beat && (e == "blur" || e == "pixelate" || e == "invert" || e == "vhs")) { I *= env; if (I <= 0.01f) return; }
+    if (beat && (e == "grain" || e == "vignette")) I *= 0.35f + 0.65f * env;
     if (e == "shake") {
-        float A = I * 0.03f * W;
+        float A = I * 0.03f * W * (beat ? 0.15f + 0.85f * env : 1.f);
         transform(1 + 0.07f * I, A * noise1(t * 9), A * noise1(t * 9 + 57), 0.03f * I * noise1(t * 7 + 13));
     } else if (e == "zoom_pulse") {
         double ph = t * 2 - std::floor(t * 2);
-        float pulse = (float)std::max(0.0, 1 - ph * 3);
+        float pulse = beat ? env : (float)std::max(0.0, 1 - ph * 3);
+        if (beat && pulse < 0.01f) return;
         transform(1 + 0.12f * I * pulse * pulse, 0, 0, 0);
     } else if (e == "blur") {
         int target = std::max(8, (int)(W / (1 + I * 12)));
@@ -830,9 +863,9 @@ void Renderer::applyEffect(const Clip& c, double lt, double strength, Frame& out
         });
         src.px.swap(fxTmp);
     } else if (e == "rgb_split" || e == "glitch" || e == "vhs") {
-        float shift = (e == "vhs" ? 0.006f : 0.012f) * I * W;
-        uint32_t seed = (uint32_t)std::floor(t / 0.08);
-        bool glitchOn = e != "glitch" || hash1(seed * 1.7) < 0.35 + 0.5 * I;
+        float shift = (e == "vhs" ? 0.006f : 0.012f) * I * W * (beat && e == "rgb_split" ? 0.1f + 0.9f * env : 1.f);
+        uint32_t seed = beat ? (uint32_t)(bIdx * 7 + (long long)std::floor(bSince / 0.04)) : (uint32_t)std::floor(t / 0.08);
+        bool glitchOn = e != "glitch" || (beat ? env > 0.3f : hash1(seed * 1.7) < 0.35 + 0.5 * I);
         if (e == "glitch" && !glitchOn) return;
         std::vector<int> rowShift(H, 0);
         if (e == "glitch") {
@@ -864,7 +897,7 @@ void Renderer::applyEffect(const Clip& c, double lt, double strength, Frame& out
         });
     } else if (e == "flash") {
         double ph = t - std::floor(t);
-        float a = (float)(I * std::max(0.0, 1 - ph * 4));
+        float a = beat ? (float)(I * std::pow(env, 1.5f)) : (float)(I * std::max(0.0, 1 - ph * 4));
         if (a <= 0) return;
         for (auto& p : out.px) {
             uint32_t o = p & 0xFF000000u;
@@ -963,7 +996,7 @@ void Renderer::render(const Project& p, const Timeline& tl, double t, Frame& out
         const Clip& c = *L.clip;
         LayerState s = Timeline::eval(L, t);
         if (c.type == ClipType::Effect) {  // adjustment layer: process everything drawn so far
-            applyEffect(c, t - c.start, s.opacity, out);
+            applyEffect(c, t - c.start, s.opacity, out, tl, t);
             continue;
         }
         if (s.opacity <= 0.002 || s.scale <= 0) continue;
