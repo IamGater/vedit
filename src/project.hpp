@@ -36,6 +36,7 @@ struct TrackAnchor { double t = 0; TrackBox box; };
 struct TrackPoint { double t = 0; float cx = 0.5f, cy = 0.5f, w = 0.1f, h = 0.1f, conf = 0; };
 struct ObjTrack {
     std::string id, clip, name;
+    std::string src;  // media of the tracked clip: any clip showing this file can carry the object (after split/cut)
     std::vector<TrackAnchor> anchors;
     std::vector<TrackPoint> pts;
     bool sample(double t, TrackPoint& out) const;  // linear interpolation, clamps to ends
@@ -173,6 +174,7 @@ struct Layer {
     int nativeW = 0, nativeH = 0;
     const ObjTrack* follow = nullptr;      // object this layer is attached to
     const Layer* followSrc = nullptr;      // layer showing that object
+    std::vector<const Layer*> followSrcs;  // all layers that can show it (split parts); the active one is used
     const ObjTrack* cam = nullptr;         // camera-follow track
     std::shared_ptr<std::vector<TrackPoint>> camPath;  // smoothed path for the camera
     std::shared_ptr<std::vector<std::array<float, 3>>> stabCorr;  // [t, dx, dy] stabilisation correction (normalised)
@@ -204,6 +206,7 @@ void canvasToSource(const Layer& l, const LayerState& s, double X, double Y, dou
 
 // Where a tracked object is on the canvas at timeline time t (pixels; size = sqrt(w*h) in canvas px).
 bool objectOnCanvas(const Timeline& tl, const ObjTrack& tr, double t, double& X, double& Y, double& size);
+std::vector<const Layer*> trackSourceLayers(const Timeline& tl, const ObjTrack& ot, const Layer* except);
 
 // validation for CLI/AI: warnings (missing media, overlaps, out-of-range in/out)
 std::vector<std::string> validateProject(const Project& p);

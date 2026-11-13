@@ -1077,7 +1077,7 @@ static void applyEffect(const std::string& kind, const std::string& value, const
         c->transition.type = value; if (c->transition.dur <= 0) c->transition.dur = 0.5;
         A.rightTab = "anim";
     } else if (kind == "filter") {
-        if (c->type == ClipType::Text || c->type == ClipType::Color) { toast(L"Фильтры применяются к видео и фото", true); return; }
+        if (c->type != ClipType::Video && c->type != ClipType::Image) { toast(L"Фильтры применяются к видео и фото", true); return; }
         c->filter = value; A.rightTab = "color";
     } else if (kind == "anim_in") { c->animIn.type = value; c->animIn.dur = value == "typewriter" ? 1.2 : 0.4; A.rightTab = "anim"; }
     else if (kind == "anim_out") { c->animOut.type = value; c->animOut.dur = 0.4; A.rightTab = "anim"; }
@@ -1094,9 +1094,12 @@ static void startExport() {
     wchar_t buf[MAX_PATH];
     std::wstring base = W(fileName(A.proj.path));
     size_t dot = base.rfind(L'.'); if (dot != std::wstring::npos) base = base.substr(0, dot);
-    wcsncpy(buf, (base + L"." + ext).c_str(), MAX_PATH);
-    std::wstring filter = A.exFormat == "mp4" ? L"MP4\0*.mp4\0" : A.exFormat == "mov" ? L"MOV\0*.mov\0" : A.exFormat == "mkv" ? L"MKV\0*.mkv\0" : A.exFormat == "webm" ? L"WebM\0*.webm\0" : A.exFormat == "gif" ? L"GIF\0*.gif\0" : L"MP3\0*.mp3\0";
-    filter += std::wstring(L"\0", 1);
+    wcsncpy(buf, (base + L"." + ext).c_str(), MAX_PATH - 1);
+    buf[MAX_PATH - 1] = 0;
+    // "DESC\0*.ext\0\0" built piecewise: a wstring made from a literal stops at the first \0
+    std::wstring up = ext;
+    for (auto& ch : up) ch = (wchar_t)towupper(ch);
+    std::wstring filter = up + std::wstring(1, L'\0') + L"*." + ext + std::wstring(2, L'\0');
     OPENFILENAMEW of{sizeof(of)};
     of.hwndOwner = A.hwnd; of.lpstrFilter = filter.c_str(); of.lpstrFile = buf; of.nMaxFile = MAX_PATH;
     of.lpstrDefExt = ext.c_str(); of.Flags = OFN_OVERWRITEPROMPT;
@@ -1525,7 +1528,15 @@ static void drawLeft() {
 // ======================= object tracking actions =======================
 static const ObjTrack* trackOfClip(const std::string& clipId) {
     const ObjTrack* last = nullptr;
-    for (auto& o : A.proj.objTracks) if (o.clip == clipId) last = &o;
+    const Clip* c = A.proj.findClip(clipId);
+    for (auto& o : A.proj.objTracks) {
+        if (o.clip == clipId) last = &o;
+        else if (c && c->type == ClipType::Video && !c->src.empty()) {  // split/cut parts of the tracked clip
+            const Clip* oc = A.proj.findClip(o.clip);
+            std::string src = oc ? oc->src : o.src;
+            if (src == c->src) last = &o;
+        }
+    }
     return last;
 }
 static bool trkProgress(double f, const std::string& s) {
@@ -1832,7 +1843,10 @@ static void drawCenter() {
             double k = (double)pw / A.proj.settings.width;
             // box aspect from the track sample
             const Layer* SL = nullptr;
-            for (auto& l : sn->tl.visual) if (l.clip->id == ot->clip) SL = &l;
+            {
+                double tnow = A.playing ? clockNow() : A.playhead;
+                for (auto* l : trackSourceLayers(sn->tl, *ot, nullptr)) if (!SL || (tnow >= l->start && tnow < l->end)) SL = l;
+            }
             double bw = sz, bh = sz;
             if (SL) {
                 LayerState ss = Timeline::eval(*SL, std::clamp(A.playhead, SL->start, SL->end - 1e-6));

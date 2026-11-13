@@ -400,6 +400,7 @@ Json Project::toJson() const {
         for (auto& o : objTracks) {
             Json oj = Json::object();
             oj["id"] = o.id; oj["clip"] = o.clip;
+            if (!o.src.empty()) oj["src"] = o.src;
             if (!o.name.empty()) oj["name"] = o.name;
             Json an = Json::array();
             for (auto& a : o.anchors) { Json e = Json::array(); e.push(r4(a.t)); e.push(r4(a.box.cx)); e.push(r4(a.box.cy)); e.push(r4(a.box.w)); e.push(r4(a.box.h)); an.push(e); }
@@ -474,7 +475,7 @@ bool Project::fromJson(const Json& j, std::string& err) {
     objTracks.clear();
     for (auto& oj : j["trackers"].items()) {
         ObjTrack o;
-        o.id = oj.get("id", ""); o.clip = oj.get("clip", ""); o.name = oj.get("name", "");
+        o.id = oj.get("id", ""); o.clip = oj.get("clip", ""); o.name = oj.get("name", ""); o.src = oj.get("src", "");
         for (auto& a : oj["anchors"].items()) o.anchors.push_back({a[(size_t)0].num(), {a[(size_t)1].num(), a[(size_t)2].num(), a[(size_t)3].num(), a[(size_t)4].num()}});
         for (auto& q : oj["points"].items()) {
             TrackPoint tp; tp.t = q[(size_t)0].num(); tp.cx = (float)q[(size_t)1].num(); tp.cy = (float)q[(size_t)2].num();
@@ -718,15 +719,39 @@ Timeline Timeline::build(const Project& p) {
             if (!tr.muted && L.clip->hasAudio()) tl.audio.push_back(L);
         }
     }
-    // attachments: link layers to the layer that shows the tracked object (vectors are final now)
+    // attachments: link layers to the layers that show the tracked object (vectors are final now)
     for (auto& L : tl.visual) {
         const Clip& c = *L.clip;
         if (c.followTrack.empty()) continue;
         const ObjTrack* ot = p.findObjTrack(c.followTrack);
         if (!ot || ot->pts.empty()) continue;
-        for (auto& S : tl.visual) if (S.clip->id == ot->clip && &S != &L) { L.follow = ot; L.followSrc = &S; break; }
+        L.followSrcs = trackSourceLayers(tl, *ot, &L);
+        if (!L.followSrcs.empty()) { L.follow = ot; L.followSrc = L.followSrcs.front(); }
     }
     return tl;
+}
+
+// Layers able to show a tracked object: the tracked clip itself and any other clip of the same media
+// (the clip may have been split, cut or duplicated; tracking data is in source time, so all of them fit).
+std::vector<const Layer*> trackSourceLayers(const Timeline& tl, const ObjTrack& ot, const Layer* except) {
+    std::string src = ot.src;
+    for (auto& S : tl.visual) if (S.clip->id == ot.clip) { src = S.clip->src; break; }
+    std::vector<const Layer*> v;
+    for (auto& S : tl.visual) {
+        if (&S == except) continue;
+        if (S.clip->id == ot.clip || (!src.empty() && S.clip->type == ClipType::Video && S.clip->src == src)) v.push_back(&S);
+    }
+    return v;
+}
+// the candidate active at t, else the nearest one in time
+static const Layer* pickSource(const std::vector<const Layer*>& v, double t) {
+    const Layer* best = nullptr; double bd = 1e18;
+    for (auto* S : v) {
+        if (t >= S->start && t < S->end) return S;
+        double d = t < S->start ? S->start - t : t - S->end;
+        if (d < bd) { bd = d; best = S; }
+    }
+    return best;
 }
 
 bool ObjTrack::sample(double t, TrackPoint& out) const {
@@ -791,8 +816,8 @@ void canvasToSource(const Layer& L, const LayerState& s, double X, double Y, dou
 }
 
 bool objectOnCanvas(const Timeline& tl, const ObjTrack& tr, double t, double& X, double& Y, double& size) {
-    for (auto& S : tl.visual) {
-        if (S.clip->id != tr.clip) continue;
+    if (const Layer* Sp = pickSource(trackSourceLayers(tl, tr, nullptr), t)) {
+        const Layer& S = *Sp;
         double ts = std::clamp(t, S.start, std::max(S.start, S.end - 1e-6));
         LayerState ss = Timeline::eval(S, ts);
         TrackPoint tp;
@@ -866,8 +891,8 @@ LayerState Timeline::eval(const Layer& L, double t, int depth) {
         }
     }
     // attached to an object: follow its position on the canvas (+ offset)
-    if (L.follow && L.followSrc && depth < 4) {
-        const Layer& S = *L.followSrc;
+    if (L.follow && !L.followSrcs.empty() && depth < 4) {
+        const Layer& S = *pickSource(L.followSrcs, t);
         double ts = std::clamp(t, S.start, std::max(S.start, S.end - 1e-6));
         LayerState ss = eval(S, ts, depth + 1);
         TrackPoint tp;
