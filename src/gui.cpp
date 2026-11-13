@@ -771,7 +771,7 @@ static void drawWave(const Clip& cl, const std::string& path, RECT band, uint32_
     const std::vector<float>* pk = MC.wave(path);
     if (!pk || pk->empty()) return;
     int mid = centred ? (band.top + band.bottom) / 2 : band.bottom - S(1), amp = centred ? (band.bottom - band.top) / 2 - S(2) : band.bottom - band.top - S(2);
-    double g = cl.mute ? 0 : std::min(1.0, cl.volume);
+    double g = cl.mute ? 0 : std::min(2.0, cl.volume * std::pow(10.0, cl.gainDb / 20));  // shows normalisation gain too
     // straight into the back buffer (a fill() per column cost a GdiFlush and a rect clip each)
     GdiFlush();
     RECT q = A.g.clip;

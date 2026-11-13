@@ -13,11 +13,21 @@ struct ThreadPool::State {
     std::mutex m;
     std::condition_variable cv, doneCv;
     const std::function<void(int)>* fn = nullptr;
-    std::atomic<int> next{0};
+    // next work index, tagged with the job generation in the high 32 bits: a worker that wakes late for a
+    // finished job can't take an index of the next job (and call a function that no longer exists)
+    std::atomic<uint64_t> next{0};
     int count = 0, active = 0;
     uint64_t gen = 0;
     bool quit = false;
 };
+
+static bool claim(std::atomic<uint64_t>& next, uint32_t gen, int count, int& out) {
+    uint64_t v = next.load();
+    for (;;) {
+        if ((uint32_t)(v >> 32) != gen || (int)(uint32_t)v >= count) return false;
+        if (next.compare_exchange_weak(v, v + 1)) { out = (int)(uint32_t)v; return true; }
+    }
+}
 
 ThreadPool::ThreadPool(int n) : st(new State) {
     if (n <= 0) n = (int)std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
@@ -32,7 +42,7 @@ ThreadPool::ThreadPool(int n) : st(new State) {
                 auto* fn = st->fn; int count = st->count;
                 st->active++;
                 lk.unlock();
-                for (int i; (i = st->next.fetch_add(1)) < count;) (*fn)(i);
+                for (int i; claim(st->next, (uint32_t)seen, count, i);) (*fn)(i);
                 lk.lock();
                 if (--st->active == 0) st->doneCv.notify_all();
             }
@@ -48,14 +58,16 @@ ThreadPool::~ThreadPool() {
 void ThreadPool::parallelFor(int count, const std::function<void(int)>& fn) {
     if (count <= 0) return;
     if (workers.empty() || count == 1) { for (int i = 0; i < count; i++) fn(i); return; }
+    uint32_t g;
     {
         std::lock_guard<std::mutex> lk(st->m);
-        st->fn = &fn; st->count = count; st->next = 0; st->gen++;
+        st->gen++; g = (uint32_t)st->gen;
+        st->fn = &fn; st->count = count; st->next = (uint64_t)g << 32;
     }
     st->cv.notify_all();
-    for (int i; (i = st->next.fetch_add(1)) < count;) fn(i);
+    for (int i; claim(st->next, g, count, i);) fn(i);
     std::unique_lock<std::mutex> lk(st->m);
-    st->doneCv.wait(lk, [&] { return st->active == 0 && st->next.load() >= count; });
+    st->doneCv.wait(lk, [&] { return st->active == 0; });  // every index is claimed; wait for those still running
 }
 
 // ---------------- sources ----------------
