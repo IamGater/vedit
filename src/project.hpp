@@ -81,6 +81,12 @@ struct Clip {
     bool freeze = false;     // show the frame at `in` for the whole duration (no audio)
     bool reverse = false;    // play the source range backwards
     bool keepPitch = true;   // speed changes keep the voice pitch
+    // ---- audio ----
+    double denoise = 0;      // 0 = off .. 1 = strong spectral noise reduction
+    double gainDb = 0;       // extra gain (set by loudness normalisation)
+    bool duck = false;       // get quieter while other (non-ducked) audio plays, e.g. music under a voice
+    double duckDb = -12;
+    std::string voiceFx;     // "" chipmunk deep robot echo radio telephone megaphone hall
     Anim speedCurve{1};      // keyframes "speed": variable speed (ramps); overrides `speed` when animated
     std::string group;       // clips with the same group move/select together
     // ---- picture ----

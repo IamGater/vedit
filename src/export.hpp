@@ -17,6 +17,7 @@ struct ExportOptions {
     std::string hw = "auto";     // auto: GPU encoder (NVENC/QSV/AMF) when it works, else CPU | gpu | cpu
     bool transparent = false;    // alpha channel: .mov -> ProRes 4444, .webm -> VP9 with alpha
     std::string audioBitrate = "192k";
+    std::string soloClip;        // export only this clip's sound over the clip's range (audio formats)
     mutable std::string usedEncoder;  // out: encoder that produced the file ("" for audio-only), also after a GPU->CPU retry
 };
 // Encoder that exportProject would use for these options (may run a quick hardware test once).
@@ -29,6 +30,9 @@ bool renderContactSheet(const Project& p, const std::vector<double>& times, int 
 
 // ---------- editing operations (all times in seconds) ----------
 namespace ops {
+// Loudness normalisation: sets gain_db so the clip's source audio reaches `target` LUFS (EBU R128).
+// id "all" = every clip with audio. msg lists the measured values.
+bool normalizeLoudness(Project& p, const std::string& id, double target, std::string& msg, std::string& err);
 std::string addMedia(Project& p, const std::string& path, const std::string& trackId, double start, double in, double duration, std::string& err);
 std::string addText(Project& p, const std::string& text, const std::string& trackId, double start, double duration, std::string& err);
 bool split(Project& p, const std::string& id, double t, std::string* newId, std::string& err);

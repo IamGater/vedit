@@ -26,6 +26,9 @@ to a cached H.264 copy automatically (`vedit add`, `render`, `frame`, or explici
 Music sync: `vedit beats song.mp3 --json` gives the tempo and every beat (time, strength 0..1) — cut clips
 on beats; effect clips with `"beat_sync": true` (zoom_pulse, flash, shake, glitch, ...) hit on the beats.
 
+Audio: clip fields `denoise` (0..1), `gain_db`, `duck` (music ducks under voice), `voice_fx`; `vedit loudness f.wav`,
+`vedit normalize p.json [clip|all]` (-14 LUFS); `vedit render p.json voice.mp3 --clip c3` exports one clip's sound.
+
 Picture/editing fields (masks, chroma key, blend, colour, LUT, flips, freeze, reverse, speed ramps, effect
 and shape clips, markers) are listed in `vedit schema` under "Editing & picture fields".
 

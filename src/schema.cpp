@@ -52,6 +52,11 @@ Tracks: "kind" video|audio, optional "muted", "hidden". Clips on one track must 
  reverse   false            play backwards (audio too)
  keyframes.speed [[0,1],[1,0.3,"ease"],[2,1]]   speed ramp (speed_preset op makes good ones)
  keep_pitch true            time-stretch keeps the voice pitch when speed != 1
+## Audio fields (video/audio clips)
+ denoise   0..1             spectral noise reduction (0 = off, 0.6 typical)
+ gain_db   -30..30          extra gain; op "normalize" / `vedit normalize` sets it to reach -14 LUFS
+ duck      false            this clip (music) gets quieter while other audio (voice) plays; duck_db -12
+ voice_fx  ""|chipmunk|deep|robot|echo|radio|telephone|megaphone|hall
  group     "g1"             clips with the same group move together in the GUI
  background_fill ""|blur|color   fill the frame behind the clip: "blur" = blurred copy (vertical video
            from horizontal); background_blur 0..1 (0.6); background_color "#000"
@@ -103,6 +108,7 @@ All ops run on a copy; if any fails nothing is saved. Array or {"ops":[...]}.
  {"op":"move", "id":"c3", "start":8, "track":"V2"}
  {"op":"cut",  "from":10.2, "to":11.0}            ripple-delete range on ALL tracks (remove pauses)
  {"op":"close_gaps", "track":"V1"}                pack clips from t=0
+ {"op":"normalize", "id":"all", "target":-14}     loudness: set gain_db per clip (id or "all")
  {"op":"track", "id":"V2", "kind":"video"}        {"op":"track_set","id":"A1","muted":true}
  {"op":"settings", "width":1080, "height":1920, "fps":30}   (vertical 9:16 video)
 

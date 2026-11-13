@@ -11,59 +11,36 @@ void AudioMixer::mix(const Project& p, const Timeline& tl, double t, float* out,
     mediaInit();
     std::fill(out, out + 2 * n, 0.f);
     double t1 = t + (double)n / rate;
-    for (const Layer& L : tl.audio) {
-        if (L.end <= t || L.start >= t1) continue;
-        const Clip& c = *L.clip;
-        int i0 = std::max(0, (int)std::ceil((L.start - t) * rate));
-        int i1 = std::min(n, (int)std::ceil((L.end - t) * rate));
-        if (i1 <= i0) continue;
-        std::string path = p.mediaPath(c);
-        std::string key = c.id + "|" + path;
-        auto& d = decs[key];
-        if (!d) {
-            d = std::make_unique<AudioDecoder>();
-            MediaInfo mi = probeMedia(path);
-            if (!mi.ok || !mi.hasAudio || !d->open(path)) { d->lastUse = nowSec(); continue; }
-        }
-        if (c.freeze) continue;  // freeze frames are silent
-        int cnt = i1 - i0;
-        tmp.resize((size_t)cnt * 2);
-        double ts = t + (double)i0 / rate;
-        double lt0 = ts - c.start;
-        double sp = c.speedAt(std::clamp(lt0, 0.0, c.duration));
-        bool variable = c.speedCurve.animated();
-        if (c.keepPitch && !c.reverse && (variable || std::fabs(sp - 1) > 0.02)) {
-            stretchRead(*d, stretch[key], L, ts, tmp.data(), cnt, rate);
-        } else if (!c.reverse && !variable) {
-            d->read(Timeline::eval(L, ts).srcTime, sp / rate, tmp.data(), cnt);
-        } else {
-            // variable speed and/or reverse without pitch correction: piecewise in blocks of 256
-            const int BLK = 256;
-            std::vector<float> blk(BLK * 2);
-            for (int b = 0; b < cnt; b += BLK) {
-                int m = std::min(BLK, cnt - b);
-                double sA = Timeline::eval(L, ts + (double)b / rate).srcTime, sB = Timeline::eval(L, ts + (double)(b + m) / rate).srcTime;
-                double step = (sB - sA) / m;
-                if (step >= 0) d->read(sA, step, tmp.data() + 2 * b, m);
-                else {
-                    d->read(sB, -step, blk.data(), m);  // read forwards, then reverse the block
-                    for (int i = 0; i < m; i++) { tmp[2 * (b + i)] = blk[2 * (m - 1 - i)]; tmp[2 * (b + i) + 1] = blk[2 * (m - 1 - i) + 1]; }
-                }
-            }
-        }
-        // gain in blocks of 128 samples with linear ramps
+    auto active = [&](const Layer& L) {
+        return L.end > t && L.start < t1 && (solo.empty() || L.clip->id == solo);
+    };
+    bool anyDuck = false;
+    for (const Layer& L : tl.audio) if (active(L) && L.clip->duck && solo.empty()) anyDuck = true;
+    // 1) everything that isn't ducked (voice, game sound, ...)
+    for (const Layer& L : tl.audio) if (active(L) && !(L.clip->duck && anyDuck)) mixLayer(p, L, t, out, n, rate, nullptr);
+    // 2) ducked clips (music) get quieter while step 1 is audible: envelope follower on its level
+    if (anyDuck) {
         const int BL = 128;
-        for (int b = 0; b < cnt; b += BL) {
-            int e = std::min(cnt, b + BL);
-            double g0 = Timeline::eval(L, ts + (double)b / rate).volume;
-            double g1 = Timeline::eval(L, ts + (double)e / rate).volume;
-            for (int i = b; i < e; i++) {
-                float g = (float)(g0 + (g1 - g0) * (i - b) / (double)(e - b));
-                out[2 * (i0 + i)] += tmp[2 * i] * g;
-                out[2 * (i0 + i) + 1] += tmp[2 * i + 1] * g;
-            }
+        int nb = (n + BL - 1) / BL;
+        duckG.assign((size_t)nb + 1, 0.f);
+        if (duckT < 0 || std::fabs(t - duckT) > 2.0 / rate) { duckEnv = 0; duckHold = 0; }
+        const double thr = 0.0056 * 0.0056;  // -45 dBFS
+        const double blkSec = (double)BL / rate;
+        const double att = 1 - std::exp(-blkSec / 0.02), rel = 1 - std::exp(-blkSec / 0.4);
+        duckG[0] = (float)duckEnv;
+        for (int b = 0; b < nb; b++) {
+            int s0 = b * BL, s1 = std::min(n, s0 + BL);
+            double e = 0;
+            for (int i = 2 * s0; i < 2 * s1; i++) e += (double)out[i] * out[i];
+            e /= std::max(1, 2 * (s1 - s0));
+            if (e > thr) duckHold = 0.3; else duckHold -= blkSec;  // hold through short pauses between words
+            double target = duckHold > 0 ? 1 : 0;
+            duckEnv += (target - duckEnv) * (target > duckEnv ? att : rel);
+            duckG[b + 1] = (float)duckEnv;
         }
-    }
+        duckT = t1;
+        for (const Layer& L : tl.audio) if (active(L) && L.clip->duck) mixLayer(p, L, t, out, n, rate, duckG.data());
+    } else duckT = -1;
     for (int i = 0; i < 2 * n; i++) {  // soft limiter
         float v = out[i];
         if (v > 0.95f || v < -0.95f) v = std::tanh(v);
@@ -71,10 +48,82 @@ void AudioMixer::mix(const Project& p, const Timeline& tl, double t, float* out,
     }
 }
 
+void AudioMixer::mixLayer(const Project& p, const Layer& L, double t, float* out, int n, int rate, const float* duckGain) {
+    const Clip& c = *L.clip;
+    int i0 = std::max(0, (int)std::ceil((L.start - t) * rate));
+    int i1 = std::min(n, (int)std::ceil((L.end - t) * rate));
+    if (i1 <= i0) return;
+    std::string path = p.mediaPath(c);
+    std::string key = c.id + "|" + path;
+    auto& d = decs[key];
+    if (!d) {
+        d = std::make_unique<AudioDecoder>();
+        MediaInfo mi = probeMedia(path);
+        if (!mi.ok || !mi.hasAudio || !d->open(path)) { d->lastUse = nowSec(); return; }
+    }
+    if (c.freeze) return;  // freeze frames are silent
+    int cnt = i1 - i0;
+    tmp.resize((size_t)cnt * 2);
+    double ts = t + (double)i0 / rate;
+    double lt0 = ts - c.start;
+    double sp = c.speedAt(std::clamp(lt0, 0.0, c.duration));
+    bool variable = c.speedCurve.animated();
+    double pitch = c.reverse ? 1 : voicePitch(c.voiceFx);
+    bool stretchSpeed = c.keepPitch && (variable || std::fabs(sp - 1) > 0.02);
+    if (!c.reverse && (stretchSpeed || pitch != 1)) {
+        // without keep_pitch the speed still shifts the pitch, as it would when resampling
+        stretchRead(*d, stretch[key], L, ts, tmp.data(), cnt, rate, c.keepPitch ? pitch : pitch * sp);
+    } else if (!c.reverse && !variable) {
+        d->read(Timeline::eval(L, ts).srcTime, sp / rate, tmp.data(), cnt);
+    } else {
+        // variable speed and/or reverse without pitch correction: piecewise in blocks of 256
+        const int BLK = 256;
+        std::vector<float> blk(BLK * 2);
+        for (int b = 0; b < cnt; b += BLK) {
+            int m = std::min(BLK, cnt - b);
+            double sA = Timeline::eval(L, ts + (double)b / rate).srcTime, sB = Timeline::eval(L, ts + (double)(b + m) / rate).srcTime;
+            double step = (sB - sA) / m;
+            if (step >= 0) d->read(sA, step, tmp.data() + 2 * b, m);
+            else {
+                d->read(sB, -step, blk.data(), m);  // read forwards, then reverse the block
+                for (int i = 0; i < m; i++) { tmp[2 * (b + i)] = blk[2 * (m - 1 - i)]; tmp[2 * (b + i) + 1] = blk[2 * (m - 1 - i) + 1]; }
+            }
+        }
+    }
+    // clip DSP: noise reduction, then the voice effect (state survives between calls while playback is continuous)
+    if (c.denoise > 0 || (!c.voiceFx.empty() && pitch == 1)) {
+        Dsp& s = dsp[key];
+        if (s.expectT < 0 || std::fabs(ts - s.expectT) > 2.0 / rate) { s.dn.reset(); s.vf.reset(); }
+        if (c.denoise > 0) s.dn.process(tmp.data(), cnt, rate, c.denoise);
+        if (!c.voiceFx.empty()) s.vf.process(c.voiceFx, tmp.data(), cnt, rate);
+        s.expectT = ts + (double)cnt / rate;
+    }
+    float extra = (float)std::pow(10.0, c.gainDb / 20);
+    float duckLin = (float)std::pow(10.0, c.duckDb / 20);
+    // gain in blocks of 128 samples with linear ramps
+    const int BL = 128;
+    for (int b = 0; b < cnt; b += BL) {
+        int e = std::min(cnt, b + BL);
+        double g0 = Timeline::eval(L, ts + (double)b / rate).volume * extra;
+        double g1 = Timeline::eval(L, ts + (double)e / rate).volume * extra;
+        for (int i = b; i < e; i++) {
+            float g = (float)(g0 + (g1 - g0) * (i - b) / (double)(e - b));
+            if (duckGain) {
+                int gi = i0 + i;
+                float f = (gi % BL) / (float)BL, env = duckGain[gi / BL] * (1 - f) + duckGain[gi / BL + 1] * f;
+                g *= 1 + env * (duckLin - 1);
+            }
+            out[2 * (i0 + i)] += tmp[2 * i] * g;
+            out[2 * (i0 + i) + 1] += tmp[2 * i + 1] * g;
+        }
+    }
+}
+
 // WSOLA time stretch: grains of Hs+O samples taken every Ha = Hs*speed input samples, aligned by
 // cross-correlation (+-W) with the previous grain's natural continuation, cross-faded over O samples.
-// Keeps the pitch while the playback speed changes (including speed ramps).
-void AudioMixer::stretchRead(AudioDecoder& d, Stretch& st, const Layer& L, double ts, float* out, int n, int rate) {
+// Keeps the pitch while the playback speed changes (including speed ramps). Reading the grains at a
+// different rate (pitch) shifts the voice up/down while the timing stays the same.
+void AudioMixer::stretchRead(AudioDecoder& d, Stretch& st, const Layer& L, double ts, float* out, int n, int rate, double pitch) {
     const int O = 512, Hs = 1024, Wd = 256, G = Hs + O, R = G + 2 * Wd;
     const Clip& c = *L.clip;
     if (st.expectT < 0 || std::fabs(ts - st.expectT) > 2.0 / rate) {  // seek / first call: reset
@@ -84,7 +133,7 @@ void AudioMixer::stretchRead(AudioDecoder& d, Stretch& st, const Layer& L, doubl
     double outT = ts + (double)(st.fifo.size() / 2) / rate;  // timeline time of the next grain's first output sample
     st.cand.resize((size_t)R * 2);
     while ((int)(st.fifo.size() / 2) < n) {
-        d.read(st.inPos - (double)Wd / rate, 1.0 / rate, st.cand.data(), R);
+        d.read(st.inPos - Wd * pitch / rate, pitch / rate, st.cand.data(), R);  // pitch != 1: grains are resampled
         int best = 0;
         if (!st.tail.empty()) {  // best alignment with the previous grain's continuation
             double bestScore = -1e30;
@@ -124,7 +173,7 @@ void AudioMixer::stretchRead(AudioDecoder& d, Stretch& st, const Layer& L, doubl
 void AudioMixer::trimIdle(double idle) {
     double now = nowSec();
     for (auto it = decs.begin(); it != decs.end();) {
-        if (now - it->second->lastUse > idle) { stretch.erase(it->first); it = decs.erase(it); } else ++it;
+        if (now - it->second->lastUse > idle) { stretch.erase(it->first); dsp.erase(it->first); it = decs.erase(it); } else ++it;
     }
 }
 

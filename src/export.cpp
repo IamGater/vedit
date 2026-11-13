@@ -1,4 +1,5 @@
 #include "export.hpp"
+#include "audiofx.hpp"
 #include "audio.hpp"
 #include "transcode.hpp"
 #include "beats.hpp"
@@ -118,6 +119,12 @@ static bool exportOnce(const Project& p, const ExportOptions& o, const std::stri
     W = std::clamp(W, 16, 8192) & ~1; H = std::clamp(H, 16, 8192) & ~1;
     double fps = p.settings.fps;
     double t0 = std::max(0.0, o.from), t1 = o.to > 0 ? o.to : p.duration();
+    if (!o.soloClip.empty()) {
+        const Clip* sc = p.findClip(o.soloClip);
+        if (!sc) { err = "no clip '" + o.soloClip + "'"; return false; }
+        if (!sc->hasAudio()) { err = "clip '" + o.soloClip + "' has no sound"; return false; }
+        t0 = sc->start; t1 = sc->end();
+    }
     if (t1 <= t0) { err = "nothing to export (empty timeline or bad range)"; return false; }
     std::string ext = extLower(o.out);
     bool audioOnly = ext == "mp3" || ext == "wav" || ext == "m4a" || ext == "aac" || ext == "flac" || ext == "ogg";
@@ -131,6 +138,7 @@ static bool exportOnce(const Project& p, const ExportOptions& o, const std::stri
         WavWriter ww;
         if (!ww.open(wav, rate)) { err = "cannot write temp audio " + wav; return false; }
         AudioMixer mixer;
+        mixer.solo = o.soloClip;
         const int N = 4800;
         std::vector<float> buf(N * 2);
         int64_t total = (int64_t)std::ceil((t1 - t0) * rate);
@@ -662,13 +670,37 @@ static bool applyOne(Project& p, const Json& op, std::string& msg, std::string& 
         msg = "added shape " + nid;
         return true;
     }
+    if (kind == "normalize") {
+        return normalizeLoudness(p, id.empty() ? "all" : id, op.get("target", -14.0), msg, err);
+    }
     if (kind == "close_gaps") {
         if (!closeGaps(p, op.get("track", ""), err)) return false;
         msg = "gaps closed";
         return true;
     }
-    err = "unknown op '" + kind + "' (add,text,color,effect,shape,set,split,delete,move,cut,freeze,detach_audio,speed_preset,marker,track,track_set,settings,close_gaps)";
+    err = "unknown op '" + kind + "' (add,text,color,effect,shape,set,split,delete,move,cut,freeze,detach_audio,speed_preset,marker,track,track_set,settings,close_gaps,normalize)";
     return false;
+}
+
+bool normalizeLoudness(Project& p, const std::string& id, double target, std::string& msg, std::string& err) {
+    target = std::clamp(target, -40.0, -5.0);
+    std::vector<Clip*> list;
+    for (auto& t : p.tracks)
+        for (auto& c : t.clips)
+            if ((id == "all" || c.id == id) && (c.type == ClipType::Video || c.type == ClipType::Audio) && !c.freeze) list.push_back(&c);
+    if (list.empty()) { err = id == "all" ? "no clips with sound" : "no audio/video clip '" + id + "'"; return false; }
+    int done = 0;
+    for (Clip* c : list) {
+        double s0 = std::min(c->sourceAt(0), c->sourceAt(c->duration)), s1 = s0 + c->sourceSpan();
+        double l = measureLufs(p.mediaPath(*c), s0, s1);
+        if (l <= -69) { if (id != "all") { err = "clip '" + c->id + "' is silent"; return false; } continue; }
+        c->gainDb = std::clamp(target - l, -20.0, 20.0);
+        msg += (msg.empty() ? "" : ", ") + c->id + ": " + fmtNum(std::round(l * 10) / 10) + " LUFS -> " + (c->gainDb >= 0 ? "+" : "") + fmtNum(std::round(c->gainDb * 10) / 10) + " dB";
+        done++;
+    }
+    if (!done) { err = "all clips are silent"; return false; }
+    msg = "normalized to " + fmtNum(target) + " LUFS: " + msg;
+    return true;
 }
 
 bool freezeFrame(Project& p, const std::string& id, double t, double dur, std::string* newId, std::string& err) {

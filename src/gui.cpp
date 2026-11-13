@@ -7,6 +7,7 @@
 #include "stabilize.hpp"
 #include "transcode.hpp"
 #include "beats.hpp"
+#include "audiofx.hpp"
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
@@ -230,7 +231,12 @@ struct App {
     std::atomic<double> exProg{0};
     std::string exResult; bool exDone = false, exOk = false;
     bool exportPanel = false;
-    int exRes = 1080, exQuality = 1; std::string exFormat = "mp4";
+    int exRes = 1080, exQuality = 1; std::string exFormat = "mp4", exAudioFmt = "mp3";
+    bool exIsAudio = false;           // the running/finished export is sound only
+    // voice recording: 0 idle, 1 countdown, 2 recording
+    Recorder rec; int recState = 0; double recCountEnd = 0, recStartT = 0; bool recMonitor = false; std::string recPath;
+    // loudness normalisation runs on a worker; results applied on the UI thread
+    std::atomic<bool> loudBusy{false}; std::mutex loudMx; std::vector<std::pair<std::string, double>> loudRes; std::string loudMsg;
     std::string exCodec = "h264"; bool exGpu = true, exAlpha = false;
     std::string exEncUsed;
     std::mutex hwMx; std::map<std::string, std::string> hwEnc; bool hwKnown = false;  // codec -> GPU encoder ("" = none)
@@ -562,6 +568,7 @@ static void startPlayback() {
         auto sn = getSnap();
         double t = A.audioPos.load();
         A.mixer.mix(sn->p, sn->tl, t, out, n, rate);
+        if (A.recState == 2 && !A.recMonitor) std::fill(out, out + 2 * n, 0.f);
         A.audioPos = t + (double)n / rate;
     });
     requestRender();
@@ -838,6 +845,7 @@ static std::wstring fmtVal(double v, int mode) {
     else if (mode == 5) swprintf(b, 32, L"%+d", (int)std::lround(v * 100));
     else if (mode == 6) swprintf(b, 32, L"%+d", (int)std::lround((v - 0.5) * 100));
     else if (mode == 7) swprintf(b, 32, L"%+.2f", v);
+    else if (mode == 8) swprintf(b, 32, L"%+.0f дБ", v);
     else swprintf(b, 32, L"%d", (int)std::lround(v));
     return b;
 }
@@ -1353,12 +1361,128 @@ static void applyEffect(const std::string& kind, const std::string& value, const
     else if (kind == "anim_out") seek(std::max(c->start, c->end() - 0.6));
 }
 
+// ======================= voice recording =======================
+static void recCancel() {
+    if (A.playing) stopPlayback();
+    if (A.recState == 2) A.rec.stop();
+    if (!A.recPath.empty()) DeleteFileW(widen(A.recPath).c_str());
+    A.recState = 0; A.recPath.clear();
+    KillTimer(A.hwnd, 8);
+    invalidate(0xFF);
+}
+static void recBegin() {
+    if (!Recorder::available()) { toast(L"Микрофон не найден — подключите его и попробуйте снова", true); return; }
+    stopPlayback();
+    A.recState = 1; A.recCountEnd = nowSec() + 3; A.recStartT = A.playhead; A.recPath.clear();
+    SetTimer(A.hwnd, 8, 50, nullptr);
+    invalidate(0xFF);
+}
+static void recGo() {  // countdown over
+    std::string dir = A.proj.dir + "\\recordings";
+    CreateDirectoryW(widen(dir).c_str(), nullptr);
+    SYSTEMTIME st; GetLocalTime(&st);
+    char b[64]; snprintf(b, sizeof b, "\\voice-%04d%02d%02d-%02d%02d%02d.wav", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    std::string err;
+    if (!A.rec.start(dir + b, err)) { A.recState = 0; KillTimer(A.hwnd, 8); toast(L"Не удалось начать запись: " + W(err), true); return; }
+    A.recPath = dir + b;
+    A.recState = 2;
+    A.playhead = A.recStartT;
+    if (getSnap()->tl.duration > A.recStartT + 0.05) startPlayback();  // the video plays along (silent unless "слышать проект")
+}
+static void recStop() {
+    if (A.recState == 1) { recCancel(); return; }
+    double t0 = A.recStartT;
+    if (A.playing) stopPlayback();
+    bool ok = A.rec.stop();
+    A.recState = 0; KillTimer(A.hwnd, 8);
+    std::string full = A.recPath; A.recPath.clear();
+    if (!ok) { toast(L"Запись слишком короткая", true); invalidate(0xFF); return; }
+    MediaInfo mi = probeMedia(full);
+    double dur = mi.ok ? mi.duration : 0;
+    // a free audio track at the recording position, else a new one
+    std::string tid;
+    for (auto& t : A.proj.tracks) {
+        if (!t.audio) continue;
+        bool free = std::none_of(t.clips.begin(), t.clips.end(), [&](const Clip& x) { return x.start < t0 + dur - 1e-6 && x.end() > t0 + 1e-6; });
+        if (free) { tid = t.id; break; }
+    }
+    if (tid.empty()) for (int n = 1;; n++) { tid = "A" + std::to_string(n); if (!A.proj.findTrack(tid)) break; }
+    std::string rel = "recordings\\" + fileName(full), err;
+    std::string id = ops::addMedia(A.proj, rel, tid, t0, 0, 0, err);
+    if (id.empty()) { toast(W(err), true); invalidate(0xFF); return; }
+    A.selId = id; A.multi.clear();
+    A.playhead = t0;
+    commit();
+    toast(L"Запись добавлена на дорожку " + W(tid) + L" · " + W(fmtTime(dur)));
+}
+static void drawRecording() {
+    if (!A.recState || A.home) return;
+    addHit(ROverlay, A.rc[ROverlay], hid("recbg"), [](const MouseEv&) {});  // nothing else is editable while recording
+    RECT pc = A.rc[RCenter];
+    A.g.fill({0, 0, A.W, pc.top}, 0x000000, 0.45f);
+    A.g.fill({0, pc.bottom, A.W, A.H}, 0x000000, 0.45f);
+    A.g.fill({0, pc.top, pc.left, pc.bottom}, 0x000000, 0.45f);
+    A.g.fill({pc.right, pc.top, A.W, pc.bottom}, 0x000000, 0.45f);
+    int cw = S(380), ch = S(150);
+    RECT r{(pc.left + pc.right - cw) / 2, pc.bottom - ch - S(16), (pc.left + pc.right + cw) / 2, pc.bottom - S(16)};
+    A.g.round(r, (float)S(14), C::panel2, 0.97f);
+    A.g.round(r, (float)S(14), C::border, 1, (float)S(1));
+    int x = r.left + S(20), w = cw - S(40), y = r.top + S(16);
+    if (A.recState == 1) {
+        int left = std::max(1, (int)std::ceil(A.recCountEnd - nowSec()));
+        A.g.text({x, y, x + w, y + S(20)}, L"Запись начнётся через", A.fSmall, C::text2, DT_CENTER | DT_SINGLELINE);
+        A.g.text({x, y + S(18), x + w, y + S(76)}, std::to_wstring(left), A.fTitle, C::text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    } else {
+        bool blink = fmod(nowSec(), 1.0) < 0.6;
+        A.g.round({x, y + S(5), x + S(12), y + S(17)}, (float)S(6), blink ? 0xff4b4b : 0x7a2a2a);
+        A.g.text({x + S(20), y, x + w, y + S(22)}, L"Идёт запись  " + W(fmtTime(A.rec.seconds())), A.fUI, C::text);
+        y += S(32);
+        RECT bar{x, y, x + w, y + S(8)};
+        A.g.round(bar, (float)S(4), C::panel4);
+        float lv = std::min(1.f, A.rec.level());
+        float db = lv > 1e-5f ? 20 * std::log10(lv) : -100;
+        float f = std::clamp((db + 60) / 60, 0.f, 1.f);  // -60..0 dBFS
+        uint32_t col = db > -3 ? 0xff4b4b : db > -12 ? 0xffc83d : C::accent;
+        if (f > 0) A.g.round({bar.left, bar.top, bar.left + std::max(S(8), (int)(w * f)), bar.bottom}, (float)S(4), col);
+        y += S(14);
+        A.g.text({x, y, x + w, y + S(18)}, db > -3 ? L"Слишком громко — отодвиньте микрофон" : db < -45 ? L"Тихо — говорите ближе к микрофону" : L"Уровень в норме", A.fTiny, C::text3);
+    }
+    int by = r.bottom - S(46);
+    toggle(ROverlay, {x, by, x + S(190), by + S(30)}, L"Слышать проект", A.recMonitor, [](bool v) { A.recMonitor = v; invalidate(1 << ROverlay); });
+    button(ROverlay, {r.right - S(20) - S(130), by, r.right - S(20), by + S(32)}, A.recState == 1 ? L"Отмена" : L"Стоп", A.recState == 1 ? I::close : L"\uE71A", A.recState == 1 ? 0 : 1,
+           [] { recStop(); }, "recstop", L"Пробел или Esc — остановить");
+}
+
+// ======================= loudness =======================
+static void normalizeAsync(const std::string& id) {
+    if (A.loudBusy) return;
+    A.loudBusy = true;
+    auto sn = getSnap();
+    std::thread([sn, id] {
+        mediaInit();
+        Project p = sn->p;
+        std::string msg, err;
+        bool ok = ops::normalizeLoudness(p, id, -14, msg, err);
+        {
+            std::lock_guard<std::mutex> lk(A.loudMx);
+            A.loudRes.clear();
+            if (ok) for (auto& t : p.tracks) for (auto& c : t.clips) if (id == "all" || c.id == id) A.loudRes.push_back({c.id, c.gainDb});
+            A.loudMsg = ok ? "" : err;
+        }
+        PostMessageW(A.hwnd, WM_APP + 10, ok, 0);
+    }).detach();
+    invalidate(1 << RRight);
+}
+
 // ======================= export =======================
-static void startExport() {
-    std::wstring ext = W(A.exFormat);
+static void startExport(const std::string& soloClip = "") {
+    bool audioOnly = !soloClip.empty() || A.exFormat == "audio";
+    std::wstring ext = W(audioOnly ? A.exAudioFmt : A.exFormat);
     wchar_t buf[MAX_PATH];
     std::wstring base = W(fileName(A.proj.path));
+    if (const Clip* sc = soloClip.empty() ? nullptr : A.proj.findClip(soloClip)) base = W(fileName(sc->src));
     size_t dot = base.rfind(L'.'); if (dot != std::wstring::npos) base = base.substr(0, dot);
+    if (!soloClip.empty()) base += L"-звук";
     wcsncpy(buf, (base + L"." + ext).c_str(), MAX_PATH - 1);
     buf[MAX_PATH - 1] = 0;
     // "DESC\0*.ext\0\0" built piecewise: a wstring made from a literal stops at the first \0
@@ -1372,6 +1496,9 @@ static void startExport() {
     stopPlayback();
     ExportOptions o;
     o.out = narrow(buf);
+    o.soloClip = soloClip;
+    if (!soloClip.empty()) A.exportPanel = true;  // show the progress card
+    A.exIsAudio = audioOnly;
     int ph = A.proj.settings.height, pw = A.proj.settings.width;
     int shortSide = std::min(pw, ph);
     if (A.exRes > 0 && A.exRes != shortSide) {
@@ -1603,6 +1730,11 @@ static void drawLeft() {
                L"Можно выделить много файлов сразу (Ctrl+A в окне выбора) или перетащить файлы и папки в окно");
         button(RLeft, {x + w - S(42), y, x + w, y + S(40)}, L"", I::folder, 3, [] { importFolderDialog(); }, "impdir", L"Импортировать всю папку (со вложенными папками)");
         y += S(52);
+        if (audioTab) {
+            button(RLeft, {x, y, x + w, y + S(40)}, L"Записать голос", L"\uE720", 0, [] { recBegin(); }, "recvoice",
+                   L"Запись с микрофона с позиции курсора: видео играет, пока вы говорите. Файл сохранится в папку проекта (recordings)");
+            y += S(52);
+        }
         std::vector<std::string> items = A.proj.media;
         for (auto& t : A.proj.tracks) for (auto& cl : t.clips) if (!cl.src.empty() && std::find(items.begin(), items.end(), cl.src) == items.end()) items.push_back(cl.src);
         std::vector<std::pair<std::string, MediaInfo>> list;
@@ -2395,7 +2527,7 @@ static void drawRight() {
         A.g.round(ic, (float)S(8), clipColor(*cl));
         A.g.text(ic, clipIcon(cl->type), A.fIconS, C::text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         A.g.text({x + S(40), y, x + w - S(30), y + S(16)}, clipName(*cl), A.fUIb, C::text);
-        A.g.text({x + S(40), y + S(16), x + w - S(30), y + S(32)}, W(fmtTime(cl->start) + " – " + fmtTime(cl->end()) + "  ·  " + fmtNum(cl->duration) + " с"), A.fSmall, C::text3);
+        A.g.text({x + S(40), y + S(16), x + w - S(30), y + S(32)}, W(fmtTime(cl->start) + " – " + fmtTime(cl->end()) + "  ·  " + fmtNum(std::round(cl->duration * 100) / 100) + " с"), A.fSmall, C::text3);
         button(R, {x + w - S(28), y + S(2), x + w, y + S(30)}, L"", I::close, 2, [] { A.selId.clear(); invalidate(0xFF); }, "desel", L"Снять выделение (Esc)");
         y += S(42);
         // tabs
@@ -2796,6 +2928,37 @@ static void drawRight() {
                 }, "detach", L"Звук станет отдельным клипом на аудиодорожке — его можно двигать и резать отдельно");
                 y += S(42);
             }
+            std::string cid = cl->id;
+            sectionTitle(x, y, w, L"Улучшение звука");
+            toggle(R, {x, y, x + w, y + S(30)}, L"Шумоподавление", cl->denoise > 0, [C2](bool v) { if (Clip* c = C2()) { c->denoise = v ? 0.6 : 0; commit(); } });
+            y += S(38);
+            if (cl->denoise > 0) {
+                slider(R, {x, y, x + w, y + S(40)}, L"Сила", cl->denoise, 0.05, 1, 1, 0.6, [C2, liveOrCommit](double v, bool f) { if (Clip* c = C2()) { c->denoise = v; liveOrCommit(f); } });
+                y += S(48);
+            }
+            int bw = (w - S(8)) / 2;
+            button(R, {x, y, x + bw, y + S(32)}, A.loudBusy ? L"Измеряю…" : L"Выровнять", nullptr, 0, [cid] { normalizeAsync(cid); }, "loudone",
+                   L"Подстроит громкость клипа к стандарту соцсетей (−14 LUFS): тихие станут громче, громкие — тише");
+            button(R, {x + bw + S(8), y, x + w, y + S(32)}, L"Выровнять все", nullptr, 0, [] { normalizeAsync("all"); }, "loudall",
+                   L"Выровнять громкость всех видео и звуков проекта — они будут звучать одинаково громко");
+            y += S(40);
+            slider(R, {x, y, x + w, y + S(40)}, L"Усиление", cl->gainDb, -20, 20, 8, 0, [C2, liveOrCommit](double v, bool f) { if (Clip* c = C2()) { c->gainDb = std::round(v); liveOrCommit(f); } });
+            y += S(48);
+            sectionTitle(x, y, w, L"Автоприглушение");
+            toggle(R, {x, y, x + w, y + S(30)}, L"Тише, когда звучит голос", cl->duck, [C2](bool v) { if (Clip* c = C2()) { c->duck = v; commit(); } });
+            y += S(38);
+            if (cl->duck) {
+                slider(R, {x, y, x + w, y + S(40)}, L"Приглушать на", cl->duckDb, -30, -3, 8, -12, [C2, liveOrCommit](double v, bool f) { if (Clip* c = C2()) { c->duckDb = std::round(v); liveOrCommit(f); } });
+                y += S(48);
+            }
+            hint(x, y, w, L"Включите для музыки: она станет тише, пока звучат голос, запись или звук видео.", 34);
+            sectionTitle(x, y, w, L"Изменение голоса");
+            y += chips(R, x, y, w, {{"", L"Нет"}, {"chipmunk", L"Бурундук"}, {"deep", L"Низкий"}, {"robot", L"Робот"}, {"echo", L"Эхо"}, {"radio", L"Радио"},
+                                    {"telephone", L"Телефон"}, {"megaphone", L"Мегафон"}, {"hall", L"Зал"}}, cl->voiceFx,
+                       [C2](const std::string& v) { if (Clip* c = C2()) { c->voiceFx = v; commit(); } }, "voicefx") + S(14);
+            button(R, {x, y, x + w, y + S(32)}, L"Сохранить звук клипа…", I::share, 0, [cid] { startExport(cid); }, "clipaudio",
+                   L"Сохранить звук этого клипа отдельным файлом (формат — как в «Экспорт → Только звук», по умолчанию MP3)");
+            y += S(44);
             sectionTitle(x, y, w, L"Плавность звука");
             fades();
         } else if (tab == "speed") {
@@ -2813,7 +2976,7 @@ static void drawRight() {
                        [setSpeed](const std::string& v) { setSpeed(atof(v.c_str())); commit(); }, "speedc") + S(14);
             slider(R, {x, y, x + w, y + S(40)}, L"Точное значение", cl->speed, 0.25, 4, 4, 1, [setSpeed, liveOrCommit](double v, bool f) { setSpeed(v); liveOrCommit(f); });
             y += S(48);
-            hint(x, y, w, L"Длительность клипа меняется вместе со скоростью: " + W(fmtNum(cl->duration)) + L" с.", 34);
+            hint(x, y, w, L"Длительность клипа меняется вместе со скоростью: " + W(fmtNum(std::round(cl->duration * 100) / 100)) + L" с.", 34);
             sectionTitle(x, y, w, L"Кривая скорости");
             std::string curPreset = cl->speedCurve.animated() ? "custom" : "";
             y += chips(R, x, y, w, {{"", L"Нет"}, {"montage", L"Монтаж"}, {"hero", L"Герой"}, {"bullet", L"Пуля"}, {"jump", L"Скачок"}, {"flash_in", L"Вспышка вход"}, {"flash_out", L"Вспышка выход"}}, curPreset,
@@ -3755,7 +3918,7 @@ static void drawOverlay() {
     else if (modal && !A.home) {
         A.g.fill(A.rc[ROverlay], 0x000000, 0.6f);
         bool vidFmt0 = A.exFormat == "mp4" || A.exFormat == "mov" || A.exFormat == "mkv";
-        int cw = S(480), ch = S(A.exporting || A.exDone ? 210 : 316 + (vidFmt0 ? 120 : 0) + (A.exFormat == "mov" || A.exFormat == "webm" ? 44 : 0));
+        int cw = S(480), ch = S(A.exporting || A.exDone ? 210 : A.exFormat == "audio" ? 250 : 316 + (vidFmt0 ? 120 : 0) + (A.exFormat == "mov" || A.exFormat == "webm" ? 44 : 0));
         std::wstring exMsg;
         int exMsgH = 0;
         if (A.exDone && !A.exporting) {
@@ -3769,7 +3932,7 @@ static void drawOverlay() {
         A.g.round(r, (float)S(16), C::border, 1, (float)S(1));
         int x = r.left + S(24), w = cw - S(48), y = r.top + S(20);
         if (A.exporting) {
-            A.g.text({x, y, x + w, y + S(28)}, L"Экспорт видео…", A.fTitle, C::text); y += S(52);
+            A.g.text({x, y, x + w, y + S(28)}, A.exIsAudio ? L"Экспорт звука…" : L"Экспорт видео…", A.fTitle, C::text); y += S(52);
             RECT bar{x, y, x + w, y + S(10)};
             A.g.round(bar, (float)S(5), C::panel4);
             A.g.round({bar.left, bar.top, bar.left + std::max(S(10), (int)(w * A.exProg.load())), bar.bottom}, (float)S(5), C::accent);
@@ -3796,7 +3959,7 @@ static void drawOverlay() {
             button(ROverlay, {r.right - S(52), y - S(2), r.right - S(20), y + S(30)}, L"", I::close, 2, [] { A.exportPanel = false; invalidate(0xFF); }, "exx", L"Закрыть (Esc)");
             y += S(44);
             A.g.text({x, y, x + w, y + S(18)}, L"Формат", A.fSmall, C::text2); y += S(24);
-            y += chips(ROverlay, x, y, w, {{"mp4", L"MP4"}, {"mov", L"MOV"}, {"mkv", L"MKV"}, {"webm", L"WebM"}, {"gif", L"GIF"}, {"mp3", L"Только звук MP3"}}, A.exFormat, [](const std::string& v) { A.exFormat = v; invalidate(0xFF); }, "exfmt") + S(18);
+            y += chips(ROverlay, x, y, w, {{"mp4", L"MP4"}, {"mov", L"MOV"}, {"mkv", L"MKV"}, {"webm", L"WebM"}, {"gif", L"GIF"}, {"audio", L"Только звук"}}, A.exFormat, [](const std::string& v) { A.exFormat = v; invalidate(0xFF); }, "exfmt") + S(18);
             bool vidFmt = A.exFormat == "mp4" || A.exFormat == "mov" || A.exFormat == "mkv";
             bool alphaOn = A.exAlpha && (A.exFormat == "mov" || A.exFormat == "webm");
             if (vidFmt && !alphaOn) {
@@ -3816,10 +3979,15 @@ static void drawOverlay() {
                 toggle(ROverlay, {x, y, x + w, y + S(30)}, A.exFormat == "mov" ? L"Прозрачный фон (ProRes 4444)" : L"Прозрачный фон (VP9 с альфа-каналом)", A.exAlpha, [](bool v) { A.exAlpha = v; invalidate(0xFF); });
                 y += S(44);
             }
-            A.g.text({x, y, x + w, y + S(18)}, L"Разрешение", A.fSmall, C::text2); y += S(24);
-            y += chips(ROverlay, x, y, w, {{"480", L"480p"}, {"720", L"720p"}, {"1080", L"1080p"}, {"1440", L"2K"}, {"2160", L"4K"}}, std::to_string(A.exRes), [](const std::string& v) { A.exRes = atoi(v.c_str()); invalidate(1 << ROverlay); }, "exres") + S(18);
-            A.g.text({x, y, x + w, y + S(18)}, L"Качество", A.fSmall, C::text2); y += S(24);
-            y += chips(ROverlay, x, y, w, {{"0", L"Быстро"}, {"1", L"Рекомендуемое"}, {"2", L"Максимальное"}}, std::to_string(A.exQuality), [](const std::string& v) { A.exQuality = atoi(v.c_str()); invalidate(1 << ROverlay); }, "exq") + S(26);
+            if (A.exFormat == "audio") {
+                A.g.text({x, y, x + w, y + S(18)}, L"Формат звука", A.fSmall, C::text2); y += S(24);
+                y += chips(ROverlay, x, y, w, {{"mp3", L"MP3"}, {"wav", L"WAV (без сжатия)"}, {"m4a", L"M4A (AAC)"}}, A.exAudioFmt, [](const std::string& v) { A.exAudioFmt = v; invalidate(1 << ROverlay); }, "exafmt") + S(26);
+            } else {
+                A.g.text({x, y, x + w, y + S(18)}, L"Разрешение", A.fSmall, C::text2); y += S(24);
+                y += chips(ROverlay, x, y, w, {{"480", L"480p"}, {"720", L"720p"}, {"1080", L"1080p"}, {"1440", L"2K"}, {"2160", L"4K"}}, std::to_string(A.exRes), [](const std::string& v) { A.exRes = atoi(v.c_str()); invalidate(1 << ROverlay); }, "exres") + S(18);
+                A.g.text({x, y, x + w, y + S(18)}, L"Качество", A.fSmall, C::text2); y += S(24);
+                y += chips(ROverlay, x, y, w, {{"0", L"Быстро"}, {"1", L"Рекомендуемое"}, {"2", L"Максимальное"}}, std::to_string(A.exQuality), [](const std::string& v) { A.exQuality = atoi(v.c_str()); invalidate(1 << ROverlay); }, "exq") + S(26);
+            }
             double d = A.proj.duration();
             A.g.text({x, y, x + w, y + S(34)}, L"Длительность: " + W(fmtTime(d)), A.fSmall, C::text3);
             button(ROverlay, {r.right - S(24) - S(170), y, r.right - S(24), y + S(36)}, L"Экспортировать", I::share, 1, [d] {
@@ -3828,6 +3996,7 @@ static void drawOverlay() {
             }, "exgo");
         }
     }
+    drawRecording();
     // popup menu (aspect ratio)
     if (A.popup == 1 && !A.home) {
         addHit(ROverlay, A.rc[ROverlay], hid("popbg"), [](const MouseEv& e) { if (e.type == EvDown) { A.popup = 0; invalidate(0xFF); } });
@@ -3948,7 +4117,7 @@ static void paint(HDC hdc) {
     A.g.resize(A.W, A.H);
     layout();
     unsigned d = A.dirty;
-    if (A.exportPanel || A.exporting || A.exDone || A.subPanel || A.trkRunning) d = 0xFF;
+    if (A.exportPanel || A.exporting || A.exDone || A.subPanel || A.trkRunning || A.recState) d = 0xFF;  // dimmed overlays cover every region
     if (A.popup || A.tipShow || (A.drag.mode == 5 && A.drag.moved)) d |= 1u << ROverlay;  // floating layers stay on top
     if (A.home) {  // start screen covers the editor
         d = 1u << ROverlay;
@@ -4002,6 +4171,7 @@ static Region regionAt(int x, int y) {
 }
 
 static void onKey(WPARAM vk) {
+    if (A.recState) { if (vk == VK_SPACE || vk == VK_ESCAPE || vk == VK_RETURN) recStop(); return; }
     bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0;
     double fr = 1.0 / A.proj.settings.fps;
     if (A.exportPanel && vk == VK_ESCAPE && !A.exporting) { A.exportPanel = false; A.exDone = false; invalidate(0xFF); return; }
@@ -4118,6 +4288,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             break;
         case WM_TIMER:
             if (w == 1) checkExternalChange();
+            if (w == 8) {  // recording: countdown, timer and level meter
+                if (A.recState == 1 && nowSec() >= A.recCountEnd) recGo();
+                if (A.recState == 2 && A.playing) {
+                    double dur = getSnap()->tl.duration;
+                    if (clockNow() >= dur - 0.05) { A.playhead = clockNow(); }  // keep recording after the end; the video just stops
+                }
+                invalidate(0xFF);
+                return 0;
+            }
             if (w == 3 && nowSec() >= A.toast.until) { KillTimer(h, 3); A.toast.text.clear(); invalidate(1 << RCenter); }
             if (w == 7) { KillTimer(h, 7); invalidate((A.playing ? 0 : 1 << RTimeline) | (1 << RLeft)); return 0; }  // library cards show thumbnails too
             if (w == 6) {  // smooth panel scrolling
@@ -4172,6 +4351,16 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (w == 1) { requestRender(); }
             invalidate(1 << RTop);
             return 0;
+        case WM_APP + 10: {  // loudness measured
+            A.loudBusy = false;
+            std::lock_guard<std::mutex> lk(A.loudMx);
+            if (!w) { toast(A.loudMsg == "all clips are silent" ? L"В клипах нет звука" : A.loudMsg.find("silent") != std::string::npos ? L"Клип беззвучный" : W(A.loudMsg), true); invalidate(1 << RRight); return 0; }
+            int n = 0;
+            for (auto& [cid, g] : A.loudRes) if (Clip* c = A.proj.findClip(cid)) { c->gainDb = g; n++; }
+            commit();
+            toast(n == 1 ? L"Громкость выровнена (−14 LUFS, как в YouTube/TikTok)" : L"Выровнено клипов: " + std::to_wstring(n));
+            return 0;
+        }
         case WM_APP + 9:  // music beats analysed: rebuild the timeline with them
             changed(0xFF);
             return 0;

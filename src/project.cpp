@@ -187,6 +187,12 @@ bool clipFromJson(const Json& j, Clip& c, std::string& err) {
     c.flipH = j.getBool("flip_h", c.flipH); c.flipV = j.getBool("flip_v", c.flipV);
     c.freeze = j.getBool("freeze", c.freeze); c.reverse = j.getBool("reverse", c.reverse);
     c.keepPitch = j.getBool("keep_pitch", c.keepPitch);
+    c.denoise = std::clamp(j.get("denoise", c.denoise), 0.0, 1.0);
+    c.gainDb = std::clamp(j.get("gain_db", c.gainDb), -30.0, 30.0);
+    c.duck = j.getBool("duck", c.duck);
+    c.duckDb = std::clamp(j.get("duck_db", c.duckDb), -40.0, 0.0);
+    c.voiceFx = j.get("voice_fx", c.voiceFx.c_str());
+    if (c.voiceFx == "none") c.voiceFx.clear();
     c.group = j.get("group", c.group.c_str());
     c.bgFill = j.get("background_fill", c.bgFill.c_str());
     c.bgBlur = j.get("background_blur", c.bgBlur);
@@ -337,6 +343,10 @@ Json clipToJson(const Clip& c) {
     if (c.freeze) j["freeze"] = true;
     if (c.reverse) j["reverse"] = true;
     if (!c.keepPitch) j["keep_pitch"] = false;
+    if (c.denoise > 0) j["denoise"] = c.denoise;
+    if (std::fabs(c.gainDb) > 1e-6) j["gain_db"] = std::round(c.gainDb * 100) / 100;
+    if (c.duck) { j["duck"] = true; if (c.duckDb != -12) j["duck_db"] = c.duckDb; }
+    if (!c.voiceFx.empty()) j["voice_fx"] = c.voiceFx;
     if (!c.group.empty()) j["group"] = c.group;
     if (!c.bgFill.empty()) { j["background_fill"] = c.bgFill; if (c.bgFill == "blur") j["background_blur"] = c.bgBlur; else j["background_color"] = colorToHex(c.bgColor); }
     if (c.blend != "normal" && !c.blend.empty()) j["blend"] = c.blend;

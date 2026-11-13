@@ -1,5 +1,6 @@
 // vedit — command-line interface for scripted / AI-driven editing.
 #include "export.hpp"
+#include "audiofx.hpp"
 #include "audio.hpp"
 #include "subtitles.hpp"
 #include "tracker.hpp"
@@ -49,6 +50,9 @@ EDITING EXTRAS (also as clip JSON fields / ops, see `vedit schema`)
   vedit stabilize <p> <videoClip> [--strength 0.6]    analyse camera shake and smooth it
   ops: freeze (at, duration), detach_audio, speed_preset (montage hero bullet jump flash_in flash_out),
        marker (at, label), effect (effect, start, duration, intensity), shape (shape, start, duration, width, height, fill)
+AUDIO (clip fields: denoise 0..1, gain_db, duck, duck_db, voice_fx; see `vedit schema`)
+  vedit loudness <media...>                    integrated loudness (LUFS, EBU R128)
+  vedit normalize <p> [clipId|all] [--target -14]   set gain_db so clips hit the target loudness
 TRACKING (VitTrack + re-detection + bidirectional anchors; first run: vedit setup-tracker)
   vedit track  <p> <videoClip> --at <s> --box x,y,w,h [--tracker objN]   track object (box in canvas px at time s);
                                     repeat with --tracker objN at another time to add a correction anchor
@@ -61,6 +65,7 @@ RENDER
                default: H.264 on the GPU (NVENC / Quick Sync / AMF) when available, else CPU (libx264).
                --transparent: alpha channel (.mov = ProRes 4444, .webm = VP9 alpha); use with a transparent
                project background (settings.background "#00000000") or just the flag (background is ignored).
+               --clip <id>: only that clip's sound over its range (use with .mp3/.wav/.m4a)
   vedit encoders                               hardware encoders that work on this PC
 MEDIA
   vedit prepare <p | media...> [--no-proxies]  convert formats Windows can't decode (MKV/WebM/VP9/AV1/ProRes...)
@@ -585,6 +590,23 @@ int main(int argc, char** argv) {
                o->pts.empty() ? 0.0 : cs / o->pts.size(), lostN, nowSec() - t0);
         return saveP(p);
     }
+    if (cmd == "loudness") {
+        if (!need(1, "loudness <media...>")) return 2;
+        for (auto& f : a.pos) {
+            double l = measureLufs(absPath(f), 0, 0);
+            if (l <= -69) printf("%s: silent / no audio\n", f.c_str());
+            else printf("%s: %.1f LUFS\n", f.c_str(), l);
+        }
+        return 0;
+    }
+    if (cmd == "normalize") {
+        if (!need(1, "normalize <project> [clipId|all] [--target -14]")) return 2;
+        if (!loadPDecode(a.pos[0], p)) return 1;
+        std::string msg;
+        if (!ops::normalizeLoudness(p, a.pos.size() > 1 ? a.pos[1] : "all", a.num("--target", -14), msg, err)) return fail(err);
+        printf("%s\n", msg.c_str());
+        return saveP(p);
+    }
     if (cmd == "stabilize") {
         if (!need(2, "stabilize <project> <videoClip> [--strength 0.6]   (0 turns it off)")) return 2;
         if (!loadPDecode(a.pos[0], p)) return 1;
@@ -703,6 +725,7 @@ int main(int argc, char** argv) {
         o.codec = a.flag("--codec");
         o.hw = a.flag("--hw", "auto");
         o.transparent = a.has("--transparent");
+        o.soloClip = a.flag("--clip");
         o.width = (int)a.num("--width", 0);
         o.from = a.num("--from", 0);
         o.to = a.num("--to", -1);
