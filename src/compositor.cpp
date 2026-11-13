@@ -300,6 +300,18 @@ static ColorMat buildColor(const Clip& c) {
     return cm;
 }
 
+void applyColorPreview(const std::string& filter, Frame& f) {
+    Clip c; c.filter = filter;
+    ColorMat cm = buildColor(c);
+    if (cm.identity) return;
+    for (auto& p : f.px) {
+        float b = (float)(p & 255), g = (float)((p >> 8) & 255), r = (float)((p >> 16) & 255);
+        float a = (float)(p >> 24);
+        auto ch = [&](int i) { return (uint32_t)std::clamp(cm.m[i][0] * r + cm.m[i][1] * g + cm.m[i][2] * b + cm.off[i] * a, 0.f, 255.f); };
+        p = (p & 0xFF000000u) | (ch(0) << 16) | (ch(1) << 8) | ch(2);
+    }
+}
+
 // ---------------- layer blit ----------------
 struct Blit {
     const Frame* src;

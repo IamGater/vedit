@@ -21,6 +21,9 @@ private:
     std::vector<std::thread> workers;
 };
 
+// Apply a named colour filter preset (bw, sepia, ...) to a frame in place — used for UI previews.
+void applyColorPreview(const std::string& filter, Frame& f);
+
 class Renderer {
 public:
     // decodeMaxW/H bound decode resolution (preview: small → low RAM; export: project size).
