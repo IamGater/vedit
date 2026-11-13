@@ -15,6 +15,7 @@
 #include <map>
 #include <algorithm>
 #include <cmath>
+#include <atomic>
 
 namespace ve {
 
@@ -53,8 +54,72 @@ static HRESULT createReader(const std::string& path, bool videoProcessing, IMFSo
     return MFCreateSourceReaderFromURL(widen(path).c_str(), attr, out);
 }
 
+// ---------------- derived media cache ----------------
+static std::string cacheKey(const std::string& src) {
+    WIN32_FILE_ATTRIBUTE_DATA d{};
+    GetFileAttributesExW(widen(src).c_str(), GetFileExInfoStandard, &d);
+    std::wstring full = widen(absPath(src));
+    CharLowerBuffW(full.data(), (DWORD)full.size());
+    char b[160];
+    snprintf(b, sizeof b, "|%lu|%lu|%lu|%lu", d.nFileSizeHigh, d.nFileSizeLow, d.ftLastWriteTime.dwHighDateTime, d.ftLastWriteTime.dwLowDateTime);
+    char h[24];
+    snprintf(h, sizeof h, "%016llx", (unsigned long long)hash64(narrow(full) + b));
+    return h;
+}
+static std::string cacheDir() {
+    std::string d = appDataDir() + "\\cache";
+    CreateDirectoryW(widen(d).c_str(), nullptr);
+    return d;
+}
+std::string compatPath(const std::string& src) { return cacheDir() + "\\" + cacheKey(src) + "_full.mp4"; }
+std::string proxyPath(const std::string& src) { return cacheDir() + "\\" + cacheKey(src) + "_proxy.mp4"; }
+static std::atomic<bool> gProxies{true};
+void setProxiesEnabled(bool on) { gProxies = on; }
+bool proxiesEnabled() { return gProxies; }
+static std::string existingCompat(const std::string& path) {
+    if (guessTypeFromPath(path) == ClipType::Image) return {};
+    std::string c = compatPath(path);
+    return fileExists(c) ? c : std::string();
+}
+
 // ---------------- probe ----------------
+static MediaInfo probeRaw(const std::string& path);
 MediaInfo probeMedia(const std::string& path) {
+    MediaInfo mi = probeRaw(path);
+    if (!mi.ok && fileExists(path)) {
+        std::string c = existingCompat(path);
+        if (!c.empty()) { MediaInfo m2 = probeRaw(c); if (m2.ok) return m2; }
+    }
+    return mi;
+}
+bool needsCompat(const std::string& path) {
+    if (!fileExists(path) || guessTypeFromPath(path) == ClipType::Image) return false;
+    if (!existingCompat(path).empty()) return false;
+    static std::mutex mtx;
+    static std::map<std::string, std::pair<int64_t, bool>> cache;
+    int64_t mt = fileMTime(path);
+    {
+        std::lock_guard<std::mutex> lk(mtx);
+        auto it = cache.find(path);
+        if (it != cache.end() && it->second.first == mt) return it->second.second;
+    }
+    // the verdict is also kept on disk (key = path+size+mtime): CLI runs are separate processes
+    std::string mark = cacheDir() + "\\" + cacheKey(path) + ".chk";
+    std::string s;
+    bool bad;
+    if (readFile(mark, s) && !s.empty()) bad = s[0] == '1';
+    else {
+        MediaInfo mi = probeRaw(path);
+        bad = !mi.ok;
+        if (!bad && mi.hasVideo) { VideoDecoder vd; bad = !vd.open(path, 64, 64, 1) || !vd.frameAt(0); }
+        else if (!bad && mi.hasAudio) { AudioDecoder ad; bad = !ad.open(path); }
+        writeFileAtomic(mark, bad ? "1" : "0");
+    }
+    std::lock_guard<std::mutex> lk(mtx);
+    cache[path] = {mt, bad};
+    return bad;
+}
+static MediaInfo probeRaw(const std::string& path) {
     static std::mutex mtx;
     static std::map<std::string, std::pair<int64_t, MediaInfo>> cache;
     int64_t mt = fileMTime(path);
@@ -153,11 +218,18 @@ static void tuneDecoder(IMFSourceReader* r, int threads) {
     }
 }
 
-bool VideoDecoder::open(const std::string& path, int maxW, int maxH, int threads) {
+bool VideoDecoder::open(const std::string& path, int maxW, int maxH, int threads, bool allowProxy) {
     // Preferred path: raw NV12 from the decoder (no MF video processor = far fewer frame buffers),
     // our own YUV->RGB + downscale. Fallback: MF advanced video processing to RGB32.
-    if (openImpl(path, maxW, maxH, threads, true)) return true;
-    return openImpl(path, maxW, maxH, threads, false);
+    auto tryOpen = [&](const std::string& p) { return openImpl(p, maxW, maxH, threads, true) || openImpl(p, maxW, maxH, threads, false); };
+    usingProxy = false;
+    if (allowProxy && gProxies) {
+        std::string px = proxyPath(path);
+        if (fileExists(px) && tryOpen(px)) { usingProxy = true; return true; }
+    }
+    if (tryOpen(path)) return true;
+    std::string c = existingCompat(path);
+    return !c.empty() && tryOpen(c);
 }
 
 bool VideoDecoder::openImpl(const std::string& path, int maxW, int maxH, int threads, bool nv12) {
@@ -484,6 +556,11 @@ static int mp3HeaderSkip(const std::string& path, int* rateOut) {
 }
 
 bool AudioDecoder::open(const std::string& path) {
+    if (openImpl(path)) return true;
+    std::string c = existingCompat(path);
+    return !c.empty() && openImpl(c);
+}
+bool AudioDecoder::openImpl(const std::string& path) {
     delete d; d = new Impl;
     buf.clear(); eof = false;
     skip = 0;

@@ -19,6 +19,18 @@ struct MediaInfo {
 };
 MediaInfo probeMedia(const std::string& path);  // cached by path+mtime, thread-safe
 
+// Derived media cache (%LOCALAPPDATA%\VEdit\cache). Decoders pick these up transparently:
+//  - compat copy: full-quality H.264/AAC MP4 of a file Media Foundation can't decode (MKV/WebM/VP9/AV1/ProRes...);
+//    used everywhere (preview, export, analysis) instead of the original.
+//  - proxy: small (<=1280 px) short-GOP copy of heavy video (4K); used only by the preview when proxies are on.
+// They are made by transcode.hpp (ffmpeg). Names derive from path+size+mtime, so edits to the source invalidate them.
+std::string compatPath(const std::string& src);
+std::string proxyPath(const std::string& src);
+void setProxiesEnabled(bool on);
+bool proxiesEnabled();
+// True when the file is media Media Foundation can't fully decode and no compat copy exists yet.
+bool needsCompat(const std::string& path);
+
 // Premultiplied BGRA frame
 struct Frame {
     int w = 0, h = 0;
@@ -31,7 +43,9 @@ class VideoDecoder {
 public:
     ~VideoDecoder();
     // maxW/maxH: decode is downscaled (by MF) to fit within this box, keeps memory low for preview.
-    bool open(const std::string& path, int maxW, int maxH, int threads = 0);  // threads 0 = decoder default
+    // allowProxy: use the preview proxy when one exists (preview only; export must see the original).
+    bool open(const std::string& path, int maxW, int maxH, int threads = 0, bool allowProxy = false);  // threads 0 = decoder default
+    bool usingProxy = false;
     const Frame* frameAt(double t);  // nullptr on failure; holds last frame past EOF
     double lastUse = 0;
     struct Impl;
@@ -55,6 +69,7 @@ public:
     void read(double t, double step, float* out, int n);
     double lastUse = 0;
 private:
+    bool openImpl(const std::string& path);
     bool fill(double until);
     void seek(double t);
     struct Impl; Impl* d = nullptr;

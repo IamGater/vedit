@@ -1,5 +1,6 @@
 #include "export.hpp"
 #include "audio.hpp"
+#include "transcode.hpp"
 #include <windows.h>
 #include <thread>
 #include <mutex>
@@ -61,7 +62,48 @@ bool renderContactSheet(const Project& p, const std::vector<double>& times, int 
     return true;
 }
 
+std::string resolveEncoder(const ExportOptions& o, std::string& err) {
+    std::string ext = extLower(o.out);
+    if (!o.encoder.empty()) return o.encoder;
+    if (o.transparent) {
+        if (ext == "mov") return "prores_ks";
+        if (ext == "webm") return "libvpx-vp9";
+        err = "прозрачный фон поддерживают только .mov (ProRes 4444) и .webm (VP9)";
+        return {};
+    }
+    std::string codec = o.codec.empty() ? (ext == "webm" ? "vp9" : "h264") : o.codec;
+    if (codec == "h265") codec = "hevc";
+    if (ext == "webm" && codec != "vp9" && codec != "av1") { err = "в .webm можно только VP9 или AV1"; return {}; }
+    if (codec == "vp9") return "libvpx-vp9";
+    if (codec == "prores") return "prores_ks";
+    if (codec != "h264" && codec != "hevc" && codec != "av1") { err = "неизвестный кодек " + codec + " (h264, hevc, av1, prores, vp9)"; return {}; }
+    if (o.hw != "cpu") {
+        std::string hw = hwEncoder(codec);
+        if (!hw.empty()) return hw;
+        if (o.hw == "gpu") { err = "видеокарта не поддерживает аппаратное кодирование " + codec; return {}; }
+    }
+    if (codec == "h264") return "libx264";
+    if (codec == "hevc") return "libx265";
+    return encoderWorks("libsvtav1") ? "libsvtav1" : "libaom-av1";
+}
+
+static bool exportOnce(const Project& p, const ExportOptions& o, const std::string& enc, const std::function<bool(double)>& progress, std::string& err);
+
 bool exportProject(const Project& p, const ExportOptions& o, const std::function<bool(double)>& progress, std::string& err) {
+    std::string ext = extLower(o.out);
+    bool audioOnly = ext == "mp3" || ext == "wav" || ext == "m4a" || ext == "aac" || ext == "flac" || ext == "ogg";
+    std::string enc;
+    if (!audioOnly && ext != "gif") { enc = resolveEncoder(o, err); if (enc.empty()) return false; }
+    if (exportOnce(p, o, enc, progress, err)) return true;
+    bool hw = enc.find("nvenc") != std::string::npos || enc.find("qsv") != std::string::npos || enc.find("amf") != std::string::npos;
+    if (!hw || err == "cancelled" || !o.encoder.empty() || o.hw == "gpu") return false;
+    // the GPU encoder failed mid-way (driver, session limit, odd size): redo on the CPU
+    ExportOptions c = o; c.hw = "cpu";
+    std::string e2 = resolveEncoder(c, err);
+    return exportOnce(p, c, e2, progress, err);
+}
+
+static bool exportOnce(const Project& p, const ExportOptions& o, const std::string& enc, const std::function<bool(double)>& progress, std::string& err) {
     mediaInit();
     std::string ffmpeg = findTool("ffmpeg");
     if (ffmpeg.empty()) { err = "ffmpeg.exe not found (put it next to vedit.exe or in PATH)"; return false; }
@@ -115,17 +157,27 @@ bool exportProject(const Project& p, const ExportOptions& o, const std::function
     snprintf(head, sizeof head, " -y -hide_banner -loglevel error -f rawvideo -pix_fmt bgra -s %dx%d -framerate %s -i pipe:0", W, H, fmtNum(fps).c_str());
     std::string cmd = q(ffmpeg) + head;
     if (!gif) cmd += " -i " + q(wav) + " -map 0:v -map 1:a";
-    std::string vf = " -vf scale=out_color_matrix=bt709:out_range=tv,format=yuv420p -colorspace bt709 -color_primaries bt709 -color_trc bt709";
+    std::string pixfmt = o.transparent ? (enc == "prores_ks" ? "yuva444p10le" : "yuva420p") : (enc == "prores_ks" ? "yuv422p10le" : "yuv420p");
+    std::string vf = " -vf scale=out_color_matrix=bt709:out_range=tv,format=" + pixfmt + " -colorspace bt709 -color_primaries bt709 -color_trc bt709";
+    bool av1 = enc.find("av1") != std::string::npos;
     if (gif) {
         cmd += " -vf \"fps=" + fmtNum(std::min(fps, 20.0)) + ",split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer\"";
-    } else if (ext == "webm") {
-        cmd += " -c:v " + (o.encoder.empty() ? std::string("libvpx-vp9") : o.encoder) + " -b:v 0 -crf " + std::to_string(std::max(o.crf + 12, 15)) + " -row-mt 1 -deadline good -cpu-used 4" + vf + " -c:a libopus -b:a 160k";
+    } else if (enc == "libvpx-vp9") {
+        cmd += " -c:v libvpx-vp9 -b:v 0 -crf " + std::to_string(std::max(o.crf + 12, 15)) + " -row-mt 1 -deadline good -cpu-used 4" + std::string(o.transparent ? " -auto-alt-ref 0" : "") + vf + " -c:a libopus -b:a 160k";
+    } else if (enc == "prores_ks") {
+        cmd += std::string(" -c:v prores_ks -profile:v ") + (o.transparent ? "4444 -alpha_bits 16" : "3") + " -vendor apl0" + vf + " -c:a pcm_s16le";
     } else {
-        std::string enc = o.encoder.empty() ? "libx264" : o.encoder;
         cmd += " -c:v " + enc;
-        if (enc == "libx264" || enc == "libx265") cmd += " -preset " + o.preset + " -crf " + std::to_string(o.crf);
-        else if (enc.find("nvenc") != std::string::npos) cmd += " -preset p5 -cq " + std::to_string(o.crf + 3) + " -b:v 0";
-        else if (enc.find("qsv") != std::string::npos || enc.find("amf") != std::string::npos) cmd += " -global_quality " + std::to_string(o.crf + 3);
+        int crf = o.crf;
+        if (enc == "libx264" || enc == "libx265") cmd += " -preset " + o.preset + " -crf " + std::to_string(crf);
+        else if (enc == "libsvtav1") cmd += " -preset 8 -crf " + std::to_string(crf + 10);
+        else if (enc == "libaom-av1") cmd += " -cpu-used 6 -row-mt 1 -b:v 0 -crf " + std::to_string(crf + 10);
+        else if (enc.find("nvenc") != std::string::npos) {
+            const char* pr = o.preset == "veryfast" || o.preset == "fast" ? "p3" : o.preset == "slow" || o.preset == "slower" ? "p7" : "p5";
+            cmd += std::string(" -preset ") + pr + " -tune hq -rc vbr -cq " + std::to_string(av1 ? crf + 10 : crf + 3) + " -b:v 0 -spatial-aq 1";
+        } else if (enc.find("qsv") != std::string::npos) cmd += " -global_quality " + std::to_string(crf + 3);
+        else if (enc.find("amf") != std::string::npos) { std::string qp = std::to_string(av1 ? crf + 12 : crf + 3); cmd += " -quality quality -rc cqp -qp_i " + qp + " -qp_p " + qp + (av1 ? "" : " -qp_b " + qp); }
+        if (enc == "libx265" || enc.rfind("hevc", 0) == 0) cmd += " -tag:v hvc1";  // plays in QuickTime / Apple devices
         cmd += vf + " -c:a aac -b:a " + o.audioBitrate;
         if (ext == "mp4" || ext == "mov" || ext == "m4v") cmd += " -movflags +faststart";
     }
@@ -135,6 +187,7 @@ bool exportProject(const Project& p, const ExportOptions& o, const std::function
 
     // 3) render frames; double-buffered: render N+1 while the writer thread pipes N
     Renderer r(std::max(W, 2), std::max(H, 2));
+    r.transparent = o.transparent;
     int64_t frames = std::max<int64_t>(1, (int64_t)std::llround((t1 - t0) * fps));
     Frame bufs[2];
     std::mutex m; std::condition_variable cv;
@@ -168,6 +221,14 @@ bool exportProject(const Project& p, const ExportOptions& o, const std::function
             if (writeFailed) break;
         }
         r.render(p, tl, t0 + (double)i / fps, bufs[slot], W, H);
+        if (o.transparent) for (auto& px : bufs[slot].px) {  // premultiplied -> straight alpha for ffmpeg's bgra
+            uint32_t a = px >> 24;
+            if (a == 0) px = 0;
+            else if (a < 255) {
+                uint32_t r = std::min(255u, ((px >> 16) & 255) * 255 / a), g = std::min(255u, ((px >> 8) & 255) * 255 / a), b = std::min(255u, (px & 255) * 255 / a);
+                px = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
         {
             std::unique_lock<std::mutex> lk(m);
             cv.wait(lk, [&] { return ready < 0 || writeFailed; });

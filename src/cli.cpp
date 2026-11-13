@@ -4,6 +4,7 @@
 #include "subtitles.hpp"
 #include "tracker.hpp"
 #include "stabilize.hpp"
+#include "transcode.hpp"
 #include <windows.h>
 #include <shellapi.h>
 #include <cstdio>
@@ -12,6 +13,7 @@
 #include <iostream>
 #include <io.h>
 #include <psapi.h>
+#include <set>
 
 using namespace ve;
 
@@ -51,8 +53,16 @@ TRACKING (VitTrack + re-detection + bidirectional anchors; first run: vedit setu
                                     e.g. --offset 0,-0.8 = just above it)
   vedit camera <p> <videoClip> <objN|none> [--zoom 2] [--smooth 0.3]   camera keeps the object centred
 RENDER
-  vedit render <p> <out.mp4|.mov|.mkv|.webm|.gif|.mp3|.wav> [--crf 20] [--preset medium]
-               [--encoder libx264|h264_nvenc|hevc_nvenc|libx265] [--width W] [--from S] [--to S]
+  vedit render <p> <out.mp4|.mov|.mkv|.webm|.gif|.mp3|.wav> [--crf 20] [--preset medium] [--width W] [--from S] [--to S]
+               [--codec h264|hevc|av1|prores|vp9] [--hw auto|gpu|cpu] [--transparent] [--encoder <ffmpeg name>]
+               default: H.264 on the GPU (NVENC / Quick Sync / AMF) when available, else CPU (libx264).
+               --transparent: alpha channel (.mov = ProRes 4444, .webm = VP9 alpha); use with a transparent
+               project background (settings.background "#00000000") or just the flag (background is ignored).
+  vedit encoders                               hardware encoders that work on this PC
+MEDIA
+  vedit prepare <p | media...> [--no-proxies]  convert formats Windows can't decode (MKV/WebM/VP9/AV1/ProRes...)
+               to a cached H.264 copy, and make 720p preview proxies for >1080p video (GUI uses them for
+               smooth playback; export always uses the originals). `vedit add` converts automatically.
   vedit schema                                 full project format + ops reference
 )";
 
@@ -67,7 +77,7 @@ struct Args {
     double num(const std::string& f, double def) const { std::string v = flag(f); return v.empty() ? def : atof(v.c_str()); }
 };
 
-static const char* BOOL_FLAGS[] = {"--json", "--ripple", "--force"};
+static const char* BOOL_FLAGS[] = {"--json", "--ripple", "--force", "--transparent", "--no-proxies"};
 
 static bool isKv(const std::string& s) {
     size_t eq = s.find('=');
@@ -118,6 +128,21 @@ static int fail(const std::string& m) { fprintf(stderr, "error: %s\n", m.c_str()
 static bool loadP(const std::string& path, Project& p) {
     std::string err;
     if (!p.load(path, err)) { fail(err); return false; }
+    return true;
+}
+// Commands that decode video first convert formats Windows can't decode (once; cached).
+static bool loadPDecode(const std::string& path, Project& p) {
+    if (!loadP(path, p)) return false;
+    std::set<std::string> seen;
+    for (auto& t : p.tracks) for (auto& c : t.clips) {
+        if (c.src.empty() || c.type == ClipType::Image) continue;
+        std::string m = p.mediaPath(c);
+        if (!seen.insert(m).second || !needsCompat(m)) continue;
+        fprintf(stderr, "converting %s (format not decodable by Windows, cached)...\n", fileName(m).c_str());
+        std::string err;
+        if (!makeCompat(m, [](double f, const std::string& s) { fprintf(stderr, _isatty(_fileno(stderr)) ? "\r%3d%% %s   " : "", (int)(f * 100), s.c_str()); return true; }, err)) { fail(err); return false; }
+        fprintf(stderr, "\n");
+    }
     return true;
 }
 static int saveP(Project& p) {
@@ -346,10 +371,53 @@ int main(int argc, char** argv) {
         return w.empty() ? 0 : 3;
     }
 
+    if (cmd == "encoders") {
+        printf("ffmpeg: %s\n", findTool("ffmpeg").empty() ? "NOT FOUND" : findTool("ffmpeg").c_str());
+        for (const char* c : {"h264", "hevc", "av1"}) {
+            std::string e = hwEncoder(c);
+            printf("%-5s GPU: %s\n", c, e.empty() ? "none (CPU will be used)" : (e + "  (" + encoderVendor(e) + ")").c_str());
+        }
+        return 0;
+    }
+    auto prepProgress = [](double f, const std::string& s) {
+        fprintf(stderr, _isatty(_fileno(stderr)) ? "\r%3d%% %s   " : "%d%% %s\n", (int)(f * 100), s.c_str());
+        return true;
+    };
+    if (cmd == "prepare") {
+        if (!need(1, "prepare <project.json | media...> [--no-proxies]")) return 2;
+        std::vector<std::string> files;
+        if (a.pos.size() == 1 && extLower(a.pos[0]) == "json") {
+            Project pp; if (!loadP(a.pos[0], pp)) return 1;
+            std::set<std::string> seen;
+            for (auto& t : pp.tracks) for (auto& c : t.clips) if (!c.src.empty() && seen.insert(pp.mediaPath(c)).second) files.push_back(pp.mediaPath(c));
+            for (auto& m : pp.media) { std::string f = resolvePath(pp.dir, m); if (seen.insert(f).second) files.push_back(f); }
+        } else for (auto& f : a.pos) files.push_back(absPath(f));
+        int conv = 0, prox = 0, failed = 0;
+        for (auto& f : files) {
+            if (!fileExists(f)) continue;
+            bool nc = needsCompat(f);
+            bool np = !a.has("--no-proxies") && !nc && wantsProxy(f);
+            if (!nc && !np) continue;
+            std::string e;
+            if (prepareMedia(f, !a.has("--no-proxies"), prepProgress, e)) { conv += nc; prox += np || (nc && fileExists(proxyPath(f))); fprintf(stderr, "\n"); }
+            else { failed++; fprintf(stderr, "\nfailed: %s: %s\n", f.c_str(), e.c_str()); }
+        }
+        printf("converted %d, proxies %d, failed %d (cache: %s\\cache)\n", conv, prox, failed, appDataDir().c_str());
+        return failed ? 1 : 0;
+    }
+
     Project p;
     if (cmd == "add") {
         if (!need(2, "add <project> <media> [--track] [--start] [--in] [--duration] [--id] [key=value...]")) return 2;
         if (!loadP(a.pos[0], p)) return 1;
+        {
+            std::string media = resolvePath(p.dir, a.pos[1]);
+            if (needsCompat(media)) {
+                fprintf(stderr, "format not decodable by Windows, converting once (cached)...\n");
+                if (!makeCompat(media, prepProgress, err)) return fail(err);
+                fprintf(stderr, "\n");
+            }
+        }
         Json op = kvToFields(a);
         op["op"] = "add"; op["src"] = a.pos[1];
         if (a.has("--track")) op["track"] = a.flag("--track");
@@ -431,7 +499,7 @@ int main(int argc, char** argv) {
     }
     if (cmd == "track") {
         if (!need(2, "track <project> <clipId> --at <timeline s> --box x,y,w,h [--source] [--tracker objN] [--name text]")) return 2;
-        if (!loadP(a.pos[0], p)) return 1;
+        if (!loadPDecode(a.pos[0], p)) return 1;
         Clip* c = p.findClip(a.pos[1]);
         if (!c || c->type != ClipType::Video) return fail("clip '" + a.pos[1] + "' is not a video clip");
         double at = a.num("--at", c->start);
@@ -485,7 +553,7 @@ int main(int argc, char** argv) {
     }
     if (cmd == "stabilize") {
         if (!need(2, "stabilize <project> <videoClip> [--strength 0.6]   (0 turns it off)")) return 2;
-        if (!loadP(a.pos[0], p)) return 1;
+        if (!loadPDecode(a.pos[0], p)) return 1;
         Clip* c = p.findClip(a.pos[1]);
         if (!c || c->type != ClipType::Video) return fail("not a video clip");
         double st = a.num("--strength", 0.6);
@@ -522,7 +590,7 @@ int main(int argc, char** argv) {
     }
     if (cmd == "camera") {
         if (!need(3, "camera <project> <videoClipId> <trackerId|none> [--zoom 2] [--smooth 0.3] [--allow-borders]")) return 2;
-        if (!loadP(a.pos[0], p)) return 1;
+        if (!loadPDecode(a.pos[0], p)) return 1;
         Clip* c = p.findClip(a.pos[1]);
         if (!c || c->type != ClipType::Video) return fail("not a video clip");
         if (a.pos[2] == "none") { c->camTrack.clear(); printf("camera follow off\n"); return saveP(p); }
@@ -567,7 +635,7 @@ int main(int argc, char** argv) {
     }
     if (cmd == "frame") {
         if (!need(3, "frame <project> <time> <out.png> [--width 960]")) return 2;
-        if (!loadP(a.pos[0], p)) return 1;
+        if (!loadPDecode(a.pos[0], p)) return 1;
         Frame f;
         int w = (int)a.num("--width", std::min(960, p.settings.width));
         renderStill(p, atof(a.pos[1].c_str()), w, 0, f);
@@ -577,7 +645,7 @@ int main(int argc, char** argv) {
     }
     if (cmd == "sheet") {
         if (!need(2, "sheet <project> <out.png> [--count 12 | --every S] [--cols 4] [--width 320]")) return 2;
-        if (!loadP(a.pos[0], p)) return 1;
+        if (!loadPDecode(a.pos[0], p)) return 1;
         double d = p.duration();
         if (d <= 0) return fail("empty timeline");
         std::vector<double> times;
@@ -591,13 +659,16 @@ int main(int argc, char** argv) {
     }
     if (cmd == "render" || cmd == "export") {
         if (!need(2, "render <project> <out.mp4> [--crf] [--preset] [--encoder] [--width] [--from] [--to]")) return 2;
-        if (!loadP(a.pos[0], p)) return 1;
+        if (!loadPDecode(a.pos[0], p)) return 1;
         for (auto& w : validateProject(p)) fprintf(stderr, "warning: %s\n", w.c_str());
         ExportOptions o;
         o.out = absPath(a.pos[1]);
         o.crf = (int)a.num("--crf", 20);
         o.preset = a.flag("--preset", "medium");
         o.encoder = a.flag("--encoder");
+        o.codec = a.flag("--codec");
+        o.hw = a.flag("--hw", "auto");
+        o.transparent = a.has("--transparent");
         o.width = (int)a.num("--width", 0);
         o.from = a.num("--from", 0);
         o.to = a.num("--to", -1);
@@ -611,7 +682,8 @@ int main(int argc, char** argv) {
         }, err);
         if (tty) fprintf(stderr, "\n");
         if (!ok) return fail(err);
-        printf("rendered %s (%ss of video in %.1fs)\n", o.out.c_str(), fmtNum((o.to > 0 ? o.to : p.duration()) - o.from).c_str(), nowSec() - t0);
+        std::string e2, enc = resolveEncoder(o, e2);
+        printf("rendered %s (%ss of video in %.1fs, %s)\n", o.out.c_str(), fmtNum((o.to > 0 ? o.to : p.duration()) - o.from).c_str(), nowSec() - t0, enc.empty() ? "audio" : enc.c_str());
         return 0;
     }
     fprintf(stderr, "unknown command '%s'\n\n%s", cmd.c_str(), USAGE);

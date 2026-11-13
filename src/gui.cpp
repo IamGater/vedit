@@ -5,6 +5,7 @@
 #include "subtitles.hpp"
 #include "tracker.hpp"
 #include "stabilize.hpp"
+#include "transcode.hpp"
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
@@ -195,6 +196,21 @@ struct App {
     std::string exResult; bool exDone = false, exOk = false;
     bool exportPanel = false;
     int exRes = 1080, exQuality = 1; std::string exFormat = "mp4";
+    std::string exCodec = "h264"; bool exGpu = true, exAlpha = false;
+    std::string exEncUsed;
+    std::mutex hwMx; std::map<std::string, std::string> hwEnc; bool hwKnown = false;  // codec -> GPU encoder ("" = none)
+    // player view
+    double pvZoom = 0;            // 0 = fit to the player, else screen px per canvas px
+    double panX = 0, panY = 0;    // pan offset of the zoomed canvas (screen px)
+    bool panning = false; POINT panStart{}; double panOX = 0, panOY = 0;
+    int prW = 0;                  // on-screen canvas width of the last paint (renderer boxes are scaled to it)
+    std::string safeZone;         // "", tiktok, reels, shorts, tv
+    bool fullPreview = false; WINDOWPLACEMENT savedPlace{sizeof(WINDOWPLACEMENT)}; LONG savedStyle = 0;
+    // derived media: background proxy maker
+    std::atomic<bool> proxies{true}, rReset{false};
+    std::thread pxThread; std::mutex pxMx; std::deque<std::string> pxQueue; bool pxBusy = false; std::atomic<bool> pxQuit{false};
+    std::atomic<double> pxProg{0}; std::string pxName;
+    std::function<void()> jobDone;  // runs on the UI thread when the modal background job finishes
     // timeline interaction
     struct Drag {
         int mode = 0;  // 1 move, 2 trimL, 3 trimR, 4 scrub, 5 media-drop, 6 preview-move, 7 preview-scale
@@ -206,7 +222,7 @@ struct App {
     // CapCut-style shell
     bool home = false;               // start screen
     std::string rightTab;            // active properties tab
-    int popup = 0; RECT popupAnchor{};  // 1 = aspect-ratio menu
+    int popup = 0; RECT popupAnchor{};  // 1 = aspect-ratio menu, 2 = preview zoom, 3 = safe zones
     std::wstring tipText; bool tipShow = false; POINT tipPos{};
     bool snapping = true;
     std::string dragKind; std::wstring dragLabel;  // library drag payload (media/text/transition/filter/anim_in/anim_out)
@@ -301,6 +317,86 @@ static void updateTitle() {
     std::wstring t = L"VEdit Studio — " + W(fileName(A.proj.path));
     SetWindowTextW(A.hwnd, t.c_str());
 }
+// ---------- GUI preferences (%LOCALAPPDATA%\\VEdit\\gui.json) ----------
+static void savePrefs() {
+    Json j = Json::object();
+    j["proxies"] = A.proxies ? 1.0 : 0.0;
+    j["safe_zone"] = A.safeZone;
+    j["export_gpu"] = A.exGpu ? 1.0 : 0.0;
+    j["export_codec"] = A.exCodec;
+    writeFileAtomic(appDataDir() + "\\gui.json", j.dump());
+}
+static void loadPrefs() {
+    std::string s; Json j;
+    if (!readFile(appDataDir() + "\\gui.json", s) || !Json::parse(s, j) || !j.isObj()) return;
+    A.proxies = j.get("proxies", 1.0) != 0;
+    A.safeZone = j.get("safe_zone", "");
+    A.exGpu = j.get("export_gpu", 1.0) != 0;
+    A.exCodec = j.get("export_codec", "h264");
+    setProxiesEnabled(A.proxies);
+}
+
+// ---------- derived media: preview proxies (background, non-blocking) ----------
+static void queueProxies(const std::vector<std::string>& files) {
+    if (!A.proxies) return;
+    std::vector<std::string> add;
+    for (auto& f : files) if (wantsProxy(f)) add.push_back(f);
+    if (add.empty()) return;
+    {
+        std::lock_guard<std::mutex> lk(A.pxMx);
+        for (auto& f : add) if (std::find(A.pxQueue.begin(), A.pxQueue.end(), f) == A.pxQueue.end()) A.pxQueue.push_back(f);
+        if (A.pxBusy) return;
+        A.pxBusy = true;
+    }
+    if (A.pxThread.joinable()) A.pxThread.join();
+    A.pxQuit = false;
+    A.pxThread = std::thread([] {
+        mediaInit();
+        for (;;) {
+            std::string f;
+            {
+                std::lock_guard<std::mutex> lk(A.pxMx);
+                if (A.pxQueue.empty() || A.pxQuit) { A.pxBusy = false; A.pxQueue.clear(); break; }
+                f = A.pxQueue.front(); A.pxName = fileName(f);
+            }
+            A.pxProg = 0;
+            PostMessageW(A.hwnd, WM_APP + 6, 0, 0);
+            std::string err;
+            makeProxy(f, [](double v, const std::string&) { A.pxProg = v; PostMessageW(A.hwnd, WM_APP + 6, 0, 0); return !A.pxQuit.load(); }, err);
+            { std::lock_guard<std::mutex> lk(A.pxMx); if (!A.pxQueue.empty()) A.pxQueue.pop_front(); }
+            A.rReset = true;  // preview reopens its decoders and picks the proxy up
+            PostMessageW(A.hwnd, WM_APP + 6, 1, 0);
+        }
+        PostMessageW(A.hwnd, WM_APP + 6, 1, 0);
+    });
+}
+static std::vector<std::string> projectMedia() {
+    std::vector<std::string> v;
+    std::set<std::string> seen;
+    for (auto& t : A.proj.tracks) for (auto& c : t.clips) if (!c.src.empty() && (c.type == ClipType::Video || c.type == ClipType::Audio) && seen.insert(A.proj.mediaPath(c)).second) v.push_back(A.proj.mediaPath(c));
+    for (auto& m : A.proj.media) { std::string f = resolvePath(A.proj.dir, m); if (guessTypeFromPath(f) != ClipType::Image && seen.insert(f).second) v.push_back(f); }
+    return v;
+}
+static void trkRun(std::function<void()> body);
+static bool trkProgress(double f, const std::string& s);
+// Formats Windows can't decode (MKV/WebM/AV1/ProRes...): convert once (modal job with progress), then continue.
+static void withPlayable(const std::vector<std::string>& files, std::function<void()> cont) {
+    std::vector<std::string> need;
+    for (auto& f : files) if (needsCompat(f)) need.push_back(f);
+    if (need.empty()) { cont(); return; }
+    A.trkInstall = false; A.jobTitle = L"Конвертация в совместимый формат";
+    A.jobDone = cont;
+    trkRun([need] {
+        std::string err;
+        A.trkOk = true;
+        for (size_t i = 0; i < need.size(); i++) {
+            size_t n = need.size();
+            if (!makeCompat(need[i], [i, n](double f, const std::string& s) { return trkProgress((i + f) / n, s); }, err)) { A.trkOk = false; break; }
+        }
+        std::lock_guard<std::mutex> lk(A.trkMx); A.trkError = err == "cancelled" ? "Отменено" : err;
+    });
+}
+
 static void loadProject(const std::string& path, bool isNew) {
     std::string err;
     Project p;
@@ -317,6 +413,7 @@ static void loadProject(const std::string& path, bool isNew) {
     A.savedMTime = fileMTime(A.proj.path);
     updateTitle();
     changed();
+    PostMessageW(A.hwnd, WM_APP + 7, 0, 0);  // check media: conversions / proxies
 }
 static void newProject() {
     SYSTEMTIME st; GetLocalTime(&st);
@@ -384,6 +481,8 @@ static void renderLoop() {
             w = A.pvW; h = A.pvH; play = A.playing;
         }
         if (w < 8 || h < 8) continue;
+        if (A.rReset.exchange(false)) r.clear();
+        r.useProxies = A.proxies;
         auto sn = getSnap();
         if (!sn) continue;
         double t0 = nowSec();
@@ -795,17 +894,20 @@ static void importDialog(bool audioOnly = false) {
     const wchar_t* p = buf.data() + dir.size() + 1;
     if (!*p) files.push_back(narrow(dir));
     else for (; *p; p += wcslen(p) + 1) files.push_back(narrow(dir + L"\\" + p));
-    int bad = 0, audio = 0;
-    for (auto& f : files) {
-        MediaInfo mi = probeMedia(f);
-        if (!mi.ok) { bad++; continue; }
-        if (!mi.hasVideo) audio++;
-        A.proj.addToBin(f);
-    }
-    if (bad) toast(L"Не удалось открыть файлов: " + std::to_wstring(bad) + L" (поддерживаются MP4/MOV/MP3/WAV/PNG/JPG)", true);
-    else toast(L"Добавлено в медиатеку. Перетащите на таймлайн или нажмите +");
-    A.leftTab = audio == (int)files.size() - bad && audio > 0 ? 1 : 0;
-    commit();
+    withPlayable(files, [files] {
+        int bad = 0, audio = 0;
+        for (auto& f : files) {
+            MediaInfo mi = probeMedia(f);
+            if (!mi.ok) { bad++; continue; }
+            if (!mi.hasVideo) audio++;
+            A.proj.addToBin(f);
+        }
+        if (bad) toast(L"Не удалось открыть файлов: " + std::to_wstring(bad), true);
+        else toast(L"Добавлено в медиатеку. Перетащите на таймлайн или нажмите +");
+        A.leftTab = audio == (int)files.size() - bad && audio > 0 ? 1 : 0;
+        commit();
+        queueProxies(files);
+    });
 }
 static void openDialog() {
     wchar_t buf[MAX_PATH] = {0};
@@ -979,7 +1081,7 @@ static void startExport() {
     std::wstring base = W(fileName(A.proj.path));
     size_t dot = base.rfind(L'.'); if (dot != std::wstring::npos) base = base.substr(0, dot);
     wcsncpy(buf, (base + L"." + ext).c_str(), MAX_PATH);
-    std::wstring filter = A.exFormat == "mp4" ? L"MP4\0*.mp4\0" : A.exFormat == "webm" ? L"WebM\0*.webm\0" : A.exFormat == "gif" ? L"GIF\0*.gif\0" : L"MP3\0*.mp3\0";
+    std::wstring filter = A.exFormat == "mp4" ? L"MP4\0*.mp4\0" : A.exFormat == "mov" ? L"MOV\0*.mov\0" : A.exFormat == "mkv" ? L"MKV\0*.mkv\0" : A.exFormat == "webm" ? L"WebM\0*.webm\0" : A.exFormat == "gif" ? L"GIF\0*.gif\0" : L"MP3\0*.mp3\0";
     filter += std::wstring(L"\0", 1);
     OPENFILENAMEW of{sizeof(of)};
     of.hwndOwner = A.hwnd; of.lpstrFilter = filter.c_str(); of.lpstrFile = buf; of.nMaxFile = MAX_PATH;
@@ -997,6 +1099,11 @@ static void startExport() {
     }
     o.crf = A.exQuality == 0 ? 24 : A.exQuality == 1 ? 20 : 16;
     o.preset = A.exQuality == 2 ? "slow" : A.exQuality == 0 ? "veryfast" : "medium";
+    bool vidFmt = A.exFormat == "mp4" || A.exFormat == "mov" || A.exFormat == "mkv";
+    o.transparent = A.exAlpha && (A.exFormat == "mov" || A.exFormat == "webm");
+    if (vidFmt) o.codec = A.exCodec == "prores" && A.exFormat != "mov" ? "h264" : A.exCodec;
+    o.hw = A.exGpu ? "auto" : "cpu";
+    { std::string e; A.exEncUsed = A.exFormat == "gif" || A.exFormat == "mp3" ? "" : resolveEncoder(o, e); }
     if (A.exThread.joinable()) A.exThread.join();
     A.exporting = true; A.exCancel = false; A.exProg = 0; A.exDone = false;
     auto sn = getSnap();
@@ -1025,6 +1132,10 @@ static void layout() {
     A.rc[RCenter] = {leftW, topH, w - rightW, h - tlH};
     A.rc[RTimeline] = {0, h - tlH, w, h};
     A.rc[ROverlay] = {0, 0, w, h};
+    if (A.fullPreview) {  // fullscreen player: only the centre region
+        for (int r = 0; r < ROverlay; r++) A.rc[r] = {0, 0, 0, 0};
+        A.rc[RCenter] = {0, 0, w, h};
+    }
 }
 static RECT card(Region r) {
     RECT c = A.rc[r];
@@ -1053,7 +1164,9 @@ static void drawTop() {
     size_t d = name.rfind(L'.'); if (d != std::wstring::npos) name = name.substr(0, d);
     RECT nr{A.W / 2 - S(220), r.top, A.W / 2 + S(220), r.bottom};
     A.g.text({nr.left, r.top, nr.right, cy + S(2)}, name, A.fUIb, C::text, DT_CENTER | DT_BOTTOM | DT_SINGLELINE);
-    A.g.text({nr.left, cy + S(2), nr.right, r.bottom - S(4)}, L"Сохраняется автоматически", A.fSmall, C::text3, DT_CENTER | DT_TOP | DT_SINGLELINE);
+    std::wstring sub = L"Сохраняется автоматически";
+    bool pxb; { std::lock_guard<std::mutex> lk(A.pxMx); pxb = A.pxBusy; if (pxb) sub = L"Прокси для плавного превью: " + W(A.pxName) + L"  " + std::to_wstring((int)(A.pxProg.load() * 100)) + L"%"; }
+    A.g.text({nr.left, cy + S(2), nr.right, r.bottom - S(4)}, sub, A.fSmall, pxb ? C::accentHi : C::text3, DT_CENTER | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
     int rx = A.W - S(14);
     RECT ex{rx - S(118), cy - S(16), rx, cy + S(16)};
     button(RTop, ex, L"Экспорт", I::share, 1, [] { A.exportPanel = true; invalidate(0xFF); }, "export", L"Сохранить готовое видео (Ctrl+E)");
@@ -1506,16 +1619,104 @@ static void addTextOnObject(const std::string& trackId) {
 }
 
 // ======================= center: player =======================
-static RECT previewRect() {
+static RECT previewArea() {  // visible viewport of the player
     RECT c = card(RCenter);
-    RECT area{c.left + S(14), c.top + S(34), c.right - S(14), c.bottom - S(54)};
+    if (A.fullPreview) return {c.left, c.top, c.right, c.bottom - S(54)};
+    return {c.left + S(14), c.top + S(34), c.right - S(14), c.bottom - S(54)};
+}
+static double fitZoom() {
+    RECT a = previewArea();
+    return std::max(0.01, std::min((double)(a.right - a.left) / A.proj.settings.width, (double)(a.bottom - a.top) / A.proj.settings.height));
+}
+static RECT previewRect() {  // the whole canvas on screen (larger than the viewport when zoomed in)
+    RECT area = previewArea();
     double aw = area.right - area.left, ah = area.bottom - area.top;
-    double ar = (double)A.proj.settings.width / A.proj.settings.height;
-    double w = aw, h = aw / ar;
-    if (h > ah) { h = ah; w = ah * ar; }
-    int pw = std::max(16, (int)w) & ~1, ph = std::max(16, (int)h) & ~1;
-    int x = (int)(area.left + (aw - pw) / 2), y = (int)(area.top + (ah - ph) / 2);
+    double k = A.pvZoom > 0 ? A.pvZoom : fitZoom();
+    int pw = std::max(16, (int)(A.proj.settings.width * k)) & ~1, ph = std::max(16, (int)(A.proj.settings.height * k)) & ~1;
+    if (A.pvZoom > 0) {  // keep at least a quarter of the viewport covered
+        double mx = std::max(0.0, (pw - aw) / 2 + aw * 0.25), my = std::max(0.0, (ph - ah) / 2 + ah * 0.25);
+        A.panX = std::clamp(A.panX, -mx, mx); A.panY = std::clamp(A.panY, -my, my);
+    } else A.panX = A.panY = 0;
+    int x = (int)(area.left + (aw - pw) / 2 + A.panX), y = (int)(area.top + (ah - ph) / 2 + A.panY);
     return {x, y, x + pw, y + ph};
+}
+static void zoomPreview(double z, POINT at) {  // z = new zoom (<=0: fit); keeps the canvas point under `at`
+    RECT pr = previewRect(), area = previewArea();
+    double u = (double)(at.x - pr.left) / std::max(1L, pr.right - pr.left), v = (double)(at.y - pr.top) / std::max(1L, pr.bottom - pr.top);
+    double fit = fitZoom();
+    if (z > 0 && std::fabs(z - fit) / fit < 0.04) z = 0;
+    if (z > 0) z = std::clamp(z, std::min(fit, 0.1), 8.0);
+    A.pvZoom = z;
+    if (z > 0) {
+        double pw = A.proj.settings.width * z, ph = A.proj.settings.height * z;
+        double aw = area.right - area.left, ah = area.bottom - area.top;
+        A.panX = at.x - u * pw - area.left - (aw - pw) / 2;
+        A.panY = at.y - v * ph - area.top - (ah - ph) / 2;
+    }
+    invalidate(1 << RCenter);
+}
+static std::wstring zoomLabel() {
+    if (A.pvZoom <= 0) return L"Вписать";
+    return std::to_wstring((int)std::lround(A.pvZoom * 100)) + L"%";
+}
+static void setFullPreview(bool on) {
+    if (on == A.fullPreview) return;
+    A.fullPreview = on; A.popup = 0;
+    if (on) {
+        A.savedStyle = GetWindowLongW(A.hwnd, GWL_STYLE);
+        A.savedPlace.length = sizeof(WINDOWPLACEMENT);
+        GetWindowPlacement(A.hwnd, &A.savedPlace);
+        MONITORINFO mi{sizeof mi};
+        GetMonitorInfoW(MonitorFromWindow(A.hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+        SetWindowLongW(A.hwnd, GWL_STYLE, (A.savedStyle & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
+        SetWindowPos(A.hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
+        if (A.edit) ShowWindow(A.edit, SW_HIDE);
+        A.editClipId.clear();
+    } else {
+        SetWindowLongW(A.hwnd, GWL_STYLE, A.savedStyle);
+        SetWindowPlacement(A.hwnd, &A.savedPlace);
+        SetWindowPos(A.hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    }
+    A.pvZoom = 0; A.panX = A.panY = 0;
+    invalidate(0xFF);
+}
+// Platform UI overlays (fractions of the canvas covered by the app's buttons/captions).
+struct SafeZone { double l, t, r, b; const wchar_t* name; bool social; };
+static bool safeZoneOf(const std::string& k, SafeZone& z) {
+    if (k == "tiktok") z = {0.05, 0.08, 0.14, 0.20, L"TikTok", true};
+    else if (k == "reels") z = {0.06, 0.14, 0.14, 0.35, L"Reels", true};
+    else if (k == "shorts") z = {0.06, 0.10, 0.16, 0.24, L"Shorts", true};
+    else if (k == "tv") z = {0.10, 0.10, 0.10, 0.10, L"Титры (ТВ)", false};
+    else return false;
+    return true;
+}
+static void drawSafeZones(RECT pr) {
+    SafeZone z;
+    if (!safeZoneOf(A.safeZone, z)) return;
+    int pw = pr.right - pr.left, ph = pr.bottom - pr.top;
+    RECT s{pr.left + (int)(pw * z.l), pr.top + (int)(ph * z.t), pr.right - (int)(pw * z.r), pr.bottom - (int)(ph * z.b)};
+    uint32_t col = 0xffd60a;
+    if (z.social) {
+        A.g.fill({pr.left, pr.top, pr.right, s.top}, 0x000000, 0.35f);
+        A.g.fill({pr.left, s.bottom, pr.right, pr.bottom}, 0x000000, 0.35f);
+        A.g.fill({pr.left, s.top, s.left, s.bottom}, 0x000000, 0.35f);
+        A.g.fill({s.right, s.top, pr.right, s.bottom}, 0x000000, 0.35f);
+        // sketch of the app UI: action buttons on the right, caption lines at the bottom
+        int bx = pr.right - (int)(pw * z.r * 0.5), br = std::max(4, (int)(pw * 0.035));
+        for (int i = 0; i < 4; i++) {
+            int by = pr.top + (int)(ph * (0.48 + i * 0.09));
+            A.g.round({bx - br, by - br, bx + br, by + br}, (float)br, 0xffffff, 0.55f, 1.5f);
+        }
+        int ly = pr.bottom - (int)(ph * z.b * 0.75);
+        A.g.round({pr.left + (int)(pw * 0.04), ly, pr.left + (int)(pw * 0.42), ly + std::max(3, ph / 90)}, 2, 0xffffff, 0.6f);
+        A.g.round({pr.left + (int)(pw * 0.04), ly + ph / 45, pr.left + (int)(pw * 0.66), ly + ph / 45 + std::max(3, ph / 110)}, 2, 0xffffff, 0.45f);
+    } else {
+        RECT act{pr.left + pw / 20, pr.top + ph / 20, pr.right - pw / 20, pr.bottom - ph / 20};
+        A.g.round(act, 2, 0x5ad1e6, 0.7f, 1.0f);
+    }
+    A.g.round(s, 2, col, 0.9f, 1.5f);
+    std::wstring lab = std::wstring(z.name) + L": безопасная зона";
+    if (s.right - s.left > A.g.textW(lab, A.fTiny) + S(12)) A.g.text({s.left + S(6), s.top + S(4), s.right, s.top + S(20)}, lab, A.fTiny, col);
 }
 
 static bool boxContains(const Renderer::Box& b, double px, double py, double* lx = nullptr, double* ly = nullptr) {
@@ -1546,13 +1747,25 @@ static void setAspect(const std::string& v) {
 }
 
 static void drawCenter() {
-    A.g.fill(A.rc[RCenter], C::bg);
     RECT c = card(RCenter);
-    A.g.round(c, (float)S(10), C::panel);
-    A.g.text({c.left + S(14), c.top + S(6), c.right - S(14), c.top + S(30)}, L"Плеер", A.fUIb, C::text2);
+    if (A.fullPreview) A.g.fill(A.rc[RCenter], 0x000000);
+    else {
+        A.g.fill(A.rc[RCenter], C::bg);
+        A.g.round(c, (float)S(10), C::panel);
+        A.g.text({c.left + S(14), c.top + S(6), c.right - S(14), c.top + S(30)}, L"Плеер", A.fUIb, C::text2);
+    }
+    RECT area = previewArea();
     RECT pr = previewRect();
+    RECT prv; IntersectRect(&prv, &pr, &area);  // visible part (hit testing)
     int pw = pr.right - pr.left, ph = pr.bottom - pr.top;
-    if (pw != A.pvW || ph != A.pvH) { { std::lock_guard<std::mutex> lk(A.rmx); A.pvW = pw; A.pvH = ph; } requestRender(); }
+    {   // render size: never above the project resolution nor 2x the viewport (zoomed views upscale instead)
+        double cap = std::min({1.0, (double)A.proj.settings.width / pw, 2.0 * (area.right - area.left) / pw});
+        int rw = pw, rh = ph;
+        if (cap < 1) { rw = std::max(16, (int)(pw * cap)) & ~1; rh = std::max(16, (int)(ph * cap)) & ~1; }
+        A.prW = pw;
+        if (rw != A.pvW || rh != A.pvH) { { std::lock_guard<std::mutex> lk(A.rmx); A.pvW = rw; A.pvH = rh; } requestRender(); }
+    }
+    A.g.push(area);
     A.g.fill(pr, 0x000000);
     bool empty = A.proj.duration() <= 0;
     if (A.shown.w == pw && A.shown.h == ph) A.g.image(A.shown, pr.left, pr.top);
@@ -1564,6 +1777,10 @@ static void drawCenter() {
             for (int x = q.left; x < q.right; x++) A.g.px[(size_t)y * A.g.w + x] = A.shown.px[(size_t)sy * A.shown.w + (x - pr.left) * A.shown.w / pw];
         }
     }
+    if (A.pvZoom > 0) {  // canvas border when zoomed: shows where the frame ends
+        A.g.round({pr.left - 1, pr.top - 1, pr.right + 1, pr.bottom + 1}, 0, C::border, 1, 1.0f);
+    }
+    drawSafeZones(pr);
     if (empty) {
         int cx = (pr.left + pr.right) / 2, cy = (pr.top + pr.bottom) / 2;
         A.g.text({pr.left, cy - S(70), pr.right, cy - S(20)}, L"", A.fIconXL, C::text3, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -1634,7 +1851,7 @@ static void drawCenter() {
             A.g.round(rr, 2, C::kf, 1, (float)S(2));
         }
         A.g.pop();
-        addHit(RCenter, pr, hid("trksel"), [pr](const MouseEv& e) {
+        addHit(RCenter, prv, hid("trksel"), [pr](const MouseEv& e) {
             if (e.type == EvDown) { A.trkDragging = true; A.trkA = {e.x, e.y}; A.trkB = A.trkA; invalidate(1 << RCenter); }
             else if (e.type == EvDrag && A.trkDragging) {
                 A.trkB = {std::clamp(e.x, (int)pr.left, (int)pr.right), std::clamp(e.y, (int)pr.top, (int)pr.bottom)};
@@ -1660,9 +1877,9 @@ static void drawCenter() {
         }, LoadCursor(nullptr, IDC_CROSS), L"Обведите объект");
     }
     if (!A.eyedropClip.empty() && !A.trkSelect) {
-        addHit(RCenter, pr, hid("eyedrop"), [pr](const MouseEv& e) {
+        addHit(RCenter, prv, hid("eyedrop"), [pr](const MouseEv& e) {
             if (e.type != EvUp) return;
-            int px = e.x - pr.left, py = e.y - pr.top;
+            int px = (int)((int64_t)(e.x - pr.left) * A.shown.w / std::max(1L, pr.right - pr.left)), py = (int)((int64_t)(e.y - pr.top) * A.shown.h / std::max(1L, pr.bottom - pr.top));
             if (A.shown.valid() && px >= 0 && py >= 0 && px < A.shown.w && py < A.shown.h) {
                 uint32_t v = A.shown.px[(size_t)py * A.shown.w + px];
                 if (Clip* c = A.proj.findClip(A.eyedropClip)) {
@@ -1675,7 +1892,7 @@ static void drawCenter() {
             commit();
         }, LoadCursor(nullptr, IDC_CROSS), L"Щёлкните по цвету фона, который нужно убрать");
     }
-    if (!empty && !A.trkSelect && A.eyedropClip.empty()) addHit(RCenter, pr, hid("canvas"), [pr](const MouseEv& e) {
+    if (!empty && !A.trkSelect && A.eyedropClip.empty()) addHit(RCenter, prv, hid("canvas"), [pr](const MouseEv& e) {
         double px = e.x - pr.left, py = e.y - pr.top;
         Clip* c = nullptr;
         if (e.type == EvDown) {
@@ -1741,6 +1958,29 @@ static void drawCenter() {
         }
     }, LoadCursor(nullptr, IDC_SIZEALL), L"Щёлкните по объекту, чтобы выделить. Тяните — переместить, за угол — масштаб");
 
+    A.g.pop();  // viewport clip
+    // view controls: safe zones, zoom, fullscreen (title row; in fullscreen: the transport bar)
+    {
+        int vy = A.fullPreview ? c.bottom - S(42) : c.top + S(4);
+        int vx = c.right - S(14);
+        if (A.fullPreview) {  // leave room for the aspect button on the right
+            std::string an0 = aspectName();
+            std::wstring al0 = (an0.empty() ? std::to_wstring(A.proj.settings.width) + L"×" + std::to_wstring(A.proj.settings.height) : W(an0)) + L"  ▾";
+            vx -= A.g.textW(al0, A.fUI) + S(24) + S(10);
+        }
+        button(RCenter, {vx - S(30), vy, vx, vy + S(28)}, L"", A.fullPreview ? L"\uE73F" : L"\uE740", 2, [] { setFullPreview(!A.fullPreview); }, "fullscr", A.fullPreview ? L"Выйти из полноэкранного режима (Esc / F11)" : L"Во весь экран (F11)");
+        vx -= S(36);
+        std::wstring zl = zoomLabel() + L"  ▾";
+        int zw = A.g.textW(zl, A.fSmall) + S(20);
+        RECT zr{vx - zw, vy, vx, vy + S(28)};
+        button(RCenter, zr, zl, nullptr, 0, [zr] { A.popup = A.popup == 2 ? 0 : 2; A.popupAnchor = zr; invalidate(0xFF); }, "zoom", L"Масштаб превью (Ctrl+колесо). Колесо и средняя кнопка — сдвиг");
+        vx -= zw + S(6);
+        SafeZone z;
+        std::wstring sl = (safeZoneOf(A.safeZone, z) ? std::wstring(z.name) : std::wstring(L"Зоны")) + L"  ▾";
+        int sw = A.g.textW(sl, A.fSmall) + S(20);
+        RECT sr{vx - sw, vy, vx, vy + S(28)};
+        button(RCenter, sr, sl, nullptr, A.safeZone.empty() ? 0 : 3, [sr] { A.popup = A.popup == 3 ? 0 : 3; A.popupAnchor = sr; invalidate(0xFF); }, "safez", L"Безопасные зоны TikTok / Reels / Shorts: где интерфейс приложения закроет картинку");
+    }
     // transport bar
     int ty = c.bottom - S(46);
     int cx = (c.left + c.right) / 2;
@@ -1764,7 +2004,8 @@ static void drawCenter() {
 
     if (!A.toast.text.empty() && nowSec() < A.toast.until) {
         int tw = std::min(A.g.textW(A.toast.text, A.fUI) + S(36), (int)(c.right - c.left - S(40)));
-        RECT tr{cx - tw / 2, pr.bottom - S(54), cx + tw / 2, pr.bottom - S(16)};
+        int tb = std::min(pr.bottom, area.bottom);
+        RECT tr{cx - tw / 2, tb - S(54), cx + tw / 2, tb - S(16)};
         A.g.round(tr, (float)S(10), A.toast.error ? 0x3a1517 : 0x14262a, 0.96f);
         A.g.round(tr, (float)S(10), A.toast.error ? C::danger : C::accent, 0.8f, (float)S(1));
         A.g.text(tr, A.toast.text, A.fUI, C::text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -1875,6 +2116,15 @@ static void drawRight() {
         y += chips(R, x, y, w, {{"24", L"24"}, {"25", L"25"}, {"30", L"30"}, {"50", L"50"}, {"60", L"60"}}, fmtNum(st.fps), [](const std::string& v) { A.proj.settings.fps = atof(v.c_str()); commit(); }, "fps") + S(16);
         sectionTitle(x, y, w, L"Цвет фона");
         y += swatches(R, x, y, w, st.background, false, [](RGBA c) { A.proj.settings.background = c; commit(); }, "bgsw") + S(20);
+        sectionTitle(x, y, w, L"Производительность");
+        toggle(R, {x, y, x + w, y + S(30)}, L"Прокси для 4K-видео", A.proxies.load(), [](bool v) {
+            A.proxies = v; setProxiesEnabled(v); savePrefs();
+            A.rReset = true; requestRender();
+            if (v) queueProxies(projectMedia());
+            invalidate(0xFF);
+        });
+        y += S(34);
+        hint(x, y, w, L"Для видео больше 1080p создаётся лёгкая копия 720p — превью не тормозит. Экспорт всегда из оригинала.", 34);
         RECT tip{x, y, x + w, y + S(150)};
         A.g.round(tip, (float)S(10), C::panel2);
         int ty2 = y + S(12);
@@ -2909,7 +3159,8 @@ static void drawOverlay() {
     if (A.subPanel && !A.home) drawSubPanel();
     else if (modal && !A.home) {
         A.g.fill(A.rc[ROverlay], 0x000000, 0.6f);
-        int cw = S(440), ch = S(A.exporting || A.exDone ? 210 : 340);
+        bool vidFmt0 = A.exFormat == "mp4" || A.exFormat == "mov" || A.exFormat == "mkv";
+        int cw = S(480), ch = S(A.exporting || A.exDone ? 210 : 316 + (vidFmt0 ? 120 : 0) + (A.exFormat == "mov" || A.exFormat == "webm" ? 44 : 0));
         RECT r{(A.W - cw) / 2, (A.H - ch) / 2, (A.W + cw) / 2, (A.H + ch) / 2};
         addHit(ROverlay, A.rc[ROverlay], hid("ovbg"), [](const MouseEv&) {});
         A.g.round(r, (float)S(16), C::panel2);
@@ -2927,6 +3178,7 @@ static void drawOverlay() {
         } else if (A.exDone) {
             A.g.text({x, y, x + w, y + S(28)}, A.exOk ? L"Готово!" : L"Ошибка экспорта", A.fTitle, A.exOk ? C::accent : C::danger); y += S(40);
             A.g.text({x, y, x + w, y + S(70)}, W(A.exResult), A.fSmall, C::text2, DT_WORDBREAK);
+            if (A.exOk && !A.exEncUsed.empty()) A.g.text({x, y + S(52), x + w, y + S(72)}, L"Кодек: " + W(A.exEncUsed) + L"  ·  " + W(encoderVendor(A.exEncUsed)), A.fSmall, C::text3);
             y += S(96);
             if (A.exOk) {
                 std::string res = A.exResult;
@@ -2941,7 +3193,26 @@ static void drawOverlay() {
             button(ROverlay, {r.right - S(52), y - S(2), r.right - S(20), y + S(30)}, L"", I::close, 2, [] { A.exportPanel = false; invalidate(0xFF); }, "exx", L"Закрыть (Esc)");
             y += S(44);
             A.g.text({x, y, x + w, y + S(18)}, L"Формат", A.fSmall, C::text2); y += S(24);
-            y += chips(ROverlay, x, y, w, {{"mp4", L"MP4 (H.264)"}, {"webm", L"WebM"}, {"gif", L"GIF"}, {"mp3", L"Только звук MP3"}}, A.exFormat, [](const std::string& v) { A.exFormat = v; invalidate(1 << ROverlay); }, "exfmt") + S(18);
+            y += chips(ROverlay, x, y, w, {{"mp4", L"MP4"}, {"mov", L"MOV"}, {"mkv", L"MKV"}, {"webm", L"WebM"}, {"gif", L"GIF"}, {"mp3", L"Только звук MP3"}}, A.exFormat, [](const std::string& v) { A.exFormat = v; invalidate(0xFF); }, "exfmt") + S(18);
+            bool vidFmt = A.exFormat == "mp4" || A.exFormat == "mov" || A.exFormat == "mkv";
+            bool alphaOn = A.exAlpha && (A.exFormat == "mov" || A.exFormat == "webm");
+            if (vidFmt && !alphaOn) {
+                A.g.text({x, y, x + w, y + S(18)}, L"Кодек", A.fSmall, C::text2); y += S(24);
+                std::vector<std::pair<std::string, std::wstring>> cs = {{"h264", L"H.264 (везде играет)"}, {"hevc", L"H.265 (меньше размер)"}, {"av1", L"AV1"}};
+                if (A.exFormat == "mov") cs.push_back({"prores", L"ProRes"});
+                std::string cur = A.exCodec == "prores" && A.exFormat != "mov" ? "h264" : A.exCodec;
+                y += chips(ROverlay, x, y, w, cs, cur, [](const std::string& v) { A.exCodec = v; savePrefs(); invalidate(1 << ROverlay); }, "excodec") + S(14);
+                std::string hw;
+                bool known;
+                { std::lock_guard<std::mutex> lk(A.hwMx); known = A.hwKnown; auto it = A.hwEnc.find(cur); if (it != A.hwEnc.end()) hw = it->second; }
+                std::wstring gl = cur == "prores" ? L"Ускорение видеокартой (для ProRes нет)" : !known ? L"Ускорение видеокартой (проверка…)" : hw.empty() ? L"Ускорение видеокартой (не поддерживается — CPU)" : L"Ускорение видеокартой: " + W(encoderVendor(hw));
+                toggle(ROverlay, {x, y, x + w, y + S(30)}, gl, A.exGpu, [](bool v) { A.exGpu = v; savePrefs(); invalidate(1 << ROverlay); });
+                y += S(40);
+            } else if (vidFmt) y += S(78);
+            if (A.exFormat == "mov" || A.exFormat == "webm") {
+                toggle(ROverlay, {x, y, x + w, y + S(30)}, A.exFormat == "mov" ? L"Прозрачный фон (ProRes 4444)" : L"Прозрачный фон (VP9 с альфа-каналом)", A.exAlpha, [](bool v) { A.exAlpha = v; invalidate(0xFF); });
+                y += S(44);
+            }
             A.g.text({x, y, x + w, y + S(18)}, L"Разрешение", A.fSmall, C::text2); y += S(24);
             y += chips(ROverlay, x, y, w, {{"480", L"480p"}, {"720", L"720p"}, {"1080", L"1080p"}, {"1440", L"2K"}, {"2160", L"4K"}}, std::to_string(A.exRes), [](const std::string& v) { A.exRes = atoi(v.c_str()); invalidate(1 << ROverlay); }, "exres") + S(18);
             A.g.text({x, y, x + w, y + S(18)}, L"Качество", A.fSmall, C::text2); y += S(24);
@@ -2974,6 +3245,43 @@ static void drawOverlay() {
             if (act) A.g.text({ir.right - S(30), ir.top, ir.right - S(8), ir.bottom}, L"", A.fIconS, C::accentHi, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             std::string v = items[i].first;
             addHit(ROverlay, ir, id, [v](const MouseEv& e) { if (e.type == EvUp) { A.popup = 0; setAspect(v); invalidate(0xFF); } });
+        }
+    }
+    if ((A.popup == 2 || A.popup == 3) && !A.home) {
+        addHit(ROverlay, A.rc[ROverlay], hid("popbg"), [](const MouseEv& e) { if (e.type == EvDown) { A.popup = 0; invalidate(0xFF); } });
+        std::vector<std::pair<std::string, std::wstring>> items;
+        std::string cur;
+        if (A.popup == 2) {
+            items = {{"0", L"Вписать в окно"}, {"0.25", L"25%"}, {"0.5", L"50%"}, {"1", L"100%  (пиксель в пиксель)"}, {"2", L"200%"}, {"4", L"400%"}};
+            cur = A.pvZoom <= 0 ? "0" : fmtNum(A.pvZoom);
+        } else {
+            items = {{"", L"Без разметки"}, {"tiktok", L"TikTok"}, {"reels", L"Instagram Reels"}, {"shorts", L"YouTube Shorts"}, {"tv", L"Титры для ТВ (90% / 80%)"}};
+            cur = A.safeZone;
+        }
+        int iw = S(250), ih = S(34);
+        int mh = (int)items.size() * ih + S(8);
+        bool down = A.popupAnchor.top < A.H / 2;
+        RECT m{A.popupAnchor.right - iw, down ? A.popupAnchor.bottom + S(6) : A.popupAnchor.top - mh - S(6), A.popupAnchor.right, 0};
+        m.bottom = m.top + mh;
+        A.g.round({m.left + S(2), m.top + S(4), m.right + S(2), m.bottom + S(4)}, (float)S(10), 0x000000, 0.4f);
+        A.g.round(m, (float)S(10), C::panel3);
+        A.g.round(m, (float)S(10), C::border, 1, (float)S(1));
+        int kind = A.popup;
+        for (size_t i = 0; i < items.size(); i++) {
+            RECT ir{m.left + S(4), m.top + S(4) + (int)i * ih, m.right - S(4), m.top + S(4) + (int)(i + 1) * ih};
+            size_t id = hid("pp" + std::to_string(kind) + items[i].first);
+            if (hovered(id)) A.g.round(ir, (float)S(6), C::panel4);
+            bool act = items[i].first == cur;
+            A.g.text({ir.left + S(12), ir.top, ir.right - S(30), ir.bottom}, items[i].second, A.fUI, act ? C::accentHi : C::text);
+            if (act) A.g.text({ir.right - S(30), ir.top, ir.right - S(8), ir.bottom}, L"\uE73E", A.fIconS, C::accentHi, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            std::string v = items[i].first;
+            addHit(ROverlay, ir, id, [v, kind](const MouseEv& e) {
+                if (e.type != EvUp) return;
+                A.popup = 0;
+                if (kind == 2) { RECT a = previewArea(); zoomPreview(atof(v.c_str()), {(a.left + a.right) / 2, (a.top + a.bottom) / 2}); }
+                else { A.safeZone = v; savePrefs(); }
+                invalidate(0xFF);
+            });
         }
     }
     // drag ghost for library items
@@ -3047,6 +3355,7 @@ static void paint(HDC hdc) {
     for (int r = 0; r < RCount; r++) {
         if (!(d & (1u << r))) continue;
         A.hits[r].clear();
+        if (r != ROverlay && IsRectEmpty(&A.rc[r])) continue;
         A.g.reset();
         if (r != ROverlay) A.g.push(A.rc[r]);
         fns[r]();
@@ -3079,6 +3388,8 @@ static void onKey(WPARAM vk) {
     double fr = 1.0 / A.proj.settings.fps;
     if (A.exportPanel && vk == VK_ESCAPE && !A.exporting) { A.exportPanel = false; A.exDone = false; invalidate(0xFF); return; }
     if (A.popup && vk == VK_ESCAPE) { A.popup = 0; invalidate(0xFF); return; }
+    if (vk == VK_F11 && !A.home) { setFullPreview(!A.fullPreview); return; }
+    if (A.fullPreview && vk == VK_ESCAPE) { setFullPreview(false); return; }
     if (A.trkSelect && vk == VK_ESCAPE) { A.trkSelect = false; A.trkDragging = false; invalidate(0xFF); return; }
     if (A.trkRunning) { if (vk == VK_ESCAPE) A.trkCancel = true; return; }
     if (A.subPanel) { if (vk == VK_ESCAPE && !A.subRunning) { A.subPanel = false; A.subDone = false; invalidate(0xFF); } return; }
@@ -3100,6 +3411,7 @@ static void onKey(WPARAM vk) {
         case 'G': if (ctrl) groupSelected(!shift); break;
         case 'M': if (!ctrl) toggleMarker(); break;
         case 'F': if (!ctrl) freezeAtPlayhead(); break;
+        case '0': if (ctrl) { A.pvZoom = 0; invalidate(1 << RCenter); } break;
         case 'A': if (ctrl) { A.multi.clear(); for (auto& t : A.proj.tracks) for (auto& x : t.clips) A.multi.insert(x.id); invalidate(0xFF); } break;
         case 'I': if (ctrl) importDialog(); break;
         case 'O': if (ctrl) openDialog(); break;
@@ -3111,8 +3423,8 @@ static void onKey(WPARAM vk) {
         case VK_HOME: seek(0); break;
         case VK_END: seek(A.proj.duration()); break;
         case VK_ESCAPE: A.selId.clear(); invalidate(0xFF); break;
-        case VK_OEM_PLUS: case VK_ADD: A.pxPerSec = std::min(1200.0, A.pxPerSec * 1.4); invalidate(1 << RTimeline); break;
-        case VK_OEM_MINUS: case VK_SUBTRACT: A.pxPerSec = std::max(2.0, A.pxPerSec / 1.4); invalidate(1 << RTimeline); break;
+        case VK_OEM_PLUS: case VK_ADD: if (ctrl) { RECT a = previewArea(); zoomPreview((A.pvZoom > 0 ? A.pvZoom : fitZoom()) * 1.25, {(a.left + a.right) / 2, (a.top + a.bottom) / 2}); } else { A.pxPerSec = std::min(1200.0, A.pxPerSec * 1.4); invalidate(1 << RTimeline); } break;
+        case VK_OEM_MINUS: case VK_SUBTRACT: if (ctrl) { RECT a = previewArea(); zoomPreview((A.pvZoom > 0 ? A.pvZoom : fitZoom()) * 0.8, {(a.left + a.right) / 2, (a.top + a.bottom) / 2}); } else { A.pxPerSec = std::max(2.0, A.pxPerSec / 1.4); invalidate(1 << RTimeline); } break;
     }
 }
 
@@ -3197,6 +3509,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 if (!A.hasPending) return 0;
                 std::swap(A.shown, A.pending);
                 A.boxes = A.pendingBoxes;
+                if (A.prW > 0 && A.shown.w > 0 && A.prW != A.shown.w) {
+                    double k = (double)A.prW / A.shown.w;
+                    for (auto& [bid, b] : A.boxes) { b.cx *= k; b.cy *= k; b.w *= k; b.h *= k; }
+                }
                 A.hasPending = false;
                 if (A.playing) A.playhead = A.pendingT;
             }
@@ -3212,11 +3528,25 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         case WM_APP + 3: if (!A.playing) invalidate(1 << RTimeline); return 0;
+        case WM_APP + 6:  // proxy progress / done
+            if (w == 1) { requestRender(); }
+            invalidate(1 << RTop);
+            return 0;
+        case WM_APP + 7: {  // project opened: convert undecodable media, queue proxies
+            if (A.home || A.trkRunning) return 0;
+            auto files = projectMedia();
+            withPlayable(files, [files] { A.rReset = true; requestRender(); queueProxies(files); invalidate(0xFF); });
+            return 0;
+        }
         case WM_APP + 5:
             if (w == 1) {
                 if (A.trkThread.joinable()) A.trkThread.join();
                 std::string err; { std::lock_guard<std::mutex> lk(A.trkMx); err = A.trkError; }
-                if (A.trkInstall) {
+                if (A.jobDone) {
+                    auto fn = std::move(A.jobDone); A.jobDone = nullptr;
+                    fn();
+                    if (!err.empty()) toast(W(err), err != "Отменено");
+                } else if (A.trkInstall) {
                     A.trkInstall = false;
                     toast(A.trkOk ? L"Трекер установлен. Теперь нажмите «Обвести объект»" : L"Установка не удалась: " + W(err), !A.trkOk);
                 } else if (A.trkOk && A.trkResult) {
@@ -3254,9 +3584,22 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             invalidate(1 << ROverlay);
             if (w == 1) { if (A.exThread.joinable()) A.exThread.join(); invalidate(0xFF); }
             return 0;
+        case WM_MBUTTONDOWN: {
+            int x = GET_X_LPARAM(l), y = GET_Y_LPARAM(l);
+            if (!A.home && A.pvZoom > 0 && inRect(previewArea(), x, y)) {
+                A.panning = true; A.panStart = {x, y}; A.panOX = A.panX; A.panOY = A.panY;
+                SetCapture(h);
+                SetCursor(LoadCursor(nullptr, IDC_SIZEALL));
+            }
+            return 0;
+        }
+        case WM_MBUTTONUP:
+            if (A.panning) { A.panning = false; ReleaseCapture(); }
+            return 0;
         case WM_MOUSEMOVE: {
             int x = GET_X_LPARAM(l), y = GET_Y_LPARAM(l);
             A.mouse = {x, y};
+            if (A.panning) { A.panX = A.panOX + (x - A.panStart.x); A.panY = A.panOY + (y - A.panStart.y); invalidate(1 << RCenter); return 0; }
             if (A.active) { A.active({EvDrag, x, y, (w & MK_CONTROL) != 0, (w & MK_SHIFT) != 0}); return 0; }
             const Hit* ht = hitAt(x, y);
             size_t id = ht ? ht->id : 0;
@@ -3306,6 +3649,19 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             int dz = GET_WHEEL_DELTA_WPARAM(w);
             bool ctrl = (GET_KEYSTATE_WPARAM(w) & MK_CONTROL) != 0, shift = (GET_KEYSTATE_WPARAM(w) & MK_SHIFT) != 0;
             Region r = regionAt(p.x, p.y);
+            if (r == RCenter && !A.home) {
+                RECT area = previewArea();
+                if (inRect(area, p.x, p.y)) {
+                    if (ctrl) {
+                        double z = (A.pvZoom > 0 ? A.pvZoom : fitZoom()) * (dz > 0 ? 1.25 : 0.8);
+                        zoomPreview(z, p);
+                    } else if (A.pvZoom > 0) {
+                        if (shift) A.panX += dz / 2.0; else A.panY += dz / 2.0;
+                        invalidate(1 << RCenter);
+                    }
+                    return 0;
+                }
+            }
             if (r == RTimeline) {
                 if (ctrl) {
                     double tc = xToT(p.x);
@@ -3345,19 +3701,23 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (files.size() == 1 && extLower(files[0]) == "json") { stopPlayback(); loadProject(files[0], false); A.home = false; invalidate(0xFF); return 0; }
             if (A.home) { A.home = false; newProject(); p = {-1, -1}; }
             bool onTl = inRect(A.rc[RTimeline], p.x, p.y);
-            double t = onTl ? std::max(0.0, xToT(p.x)) : -1;
-            int bad = 0;
-            for (auto& f : files) {
-                MediaInfo mi = probeMedia(f);
-                if (!mi.ok) { bad++; continue; }
-                A.proj.addToBin(f);
-                std::string err;
-                std::string id = ops::addMedia(A.proj, f, "", t, 0, 0, err);
-                if (id.empty() && t >= 0) id = ops::addMedia(A.proj, f, A.proj.newTrackId(!mi.hasVideo), t, 0, 0, err);
-                if (!id.empty()) { A.selId = id; if (t >= 0) t = A.proj.findClip(id)->end(); }
-            }
-            if (bad) toast(L"Не поддерживается файлов: " + std::to_wstring(bad), true);
-            commit();
+            double t0 = onTl ? std::max(0.0, xToT(p.x)) : -1;
+            withPlayable(files, [files, t0] {
+                double t = t0;
+                int bad = 0;
+                for (auto& f : files) {
+                    MediaInfo mi = probeMedia(f);
+                    if (!mi.ok) { bad++; continue; }
+                    A.proj.addToBin(f);
+                    std::string err;
+                    std::string id = ops::addMedia(A.proj, f, "", t, 0, 0, err);
+                    if (id.empty() && t >= 0) id = ops::addMedia(A.proj, f, A.proj.newTrackId(!mi.hasVideo), t, 0, 0, err);
+                    if (!id.empty()) { A.selId = id; if (t >= 0) t = A.proj.findClip(id)->end(); }
+                }
+                if (bad) toast(L"Не поддерживается файлов: " + std::to_wstring(bad), true);
+                commit();
+                queueProxies(files);
+            });
             return 0;
         }
         case WM_CLOSE:
@@ -3365,6 +3725,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             DestroyWindow(h);
             return 0;
         case WM_DESTROY:
+            A.pxQuit = true;
+            if (A.pxThread.joinable()) A.pxThread.detach();  // ffmpeg stops when its progress pipe closes
             stopPlayback();
             saveNow();
             { std::lock_guard<std::mutex> lk(A.rmx); A.rQuit = true; }
@@ -3384,6 +3746,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     mediaInit();
+    loadPrefs();
     WNDCLASSEXW wc{sizeof wc};
     wc.style = CS_DBLCLKS;
     wc.lpfnWndProc = WndProc;
@@ -3418,6 +3781,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         if (d > 0) A.pxPerSec = std::clamp((b.right - b.left - S(60)) / d, 2.0, 400.0);
     }
     requestRender();
+    std::thread([] {  // detect GPU encoders for the export panel (cached after the first run)
+        std::map<std::string, std::string> m;
+        for (const char* c : {"h264", "hevc", "av1"}) m[c] = hwEncoder(c);
+        { std::lock_guard<std::mutex> lk(A.hwMx); A.hwEnc = m; A.hwKnown = true; }
+        PostMessageW(A.hwnd, WM_APP + 6, 0, 0);
+    }).detach();
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     return 0;

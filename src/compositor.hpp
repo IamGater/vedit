@@ -37,6 +37,7 @@ public:
     std::map<std::string, Box> boxes;
     int decoderThreads = 0;  // per-video decoder threads (preview uses few to save RAM)
     bool transparent = false; // render with a transparent background (alpha export)
+    bool useProxies = false;  // preview only: decode 4K sources from their proxy files when present
 private:
     struct Source;
     Source* getSource(const Project& p, const Clip& c);

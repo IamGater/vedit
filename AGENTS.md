@@ -17,7 +17,14 @@ Run `vedit schema` for the complete format + operation reference (always up to d
    `split`, `rm`, `move`, `cut`).
 4. **Verify** — `vedit info p.json` (ids and times), `vedit validate p.json`,
    `vedit sheet p.json sheet.png --every 1 --cols 5` then look at the PNG; `vedit frame p.json 12.5 f.png`.
-5. **Render** — `vedit render p.json out.mp4 [--crf 18] [--encoder h264_nvenc]` (also .webm .gif .mp3).
+5. **Render** — `vedit render p.json out.mp4 [--crf 18]` (also .mov .mkv .webm .gif .mp3). The GPU encoder
+   (NVENC / Quick Sync / AMF) is used automatically when it works, else the CPU. `--codec hevc|av1|prores`,
+   `--hw cpu`, `--transparent` (.mov = ProRes 4444, .webm = VP9 alpha) for overlays with alpha.
+
+Any input format ffmpeg reads is fine: MKV/WebM/AV1/ProRes etc. that Windows can't decode are converted once
+to a cached H.264 copy automatically (`vedit add`, `render`, `frame`, or explicitly `vedit prepare p.json`).
+Picture/editing fields (masks, chroma key, blend, colour, LUT, flips, freeze, reverse, speed ramps, effect
+and shape clips, markers) are listed in `vedit schema` under "Editing & picture fields".
 
 ## Speech: transcripts and word-by-word captions
 

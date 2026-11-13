@@ -97,7 +97,7 @@ Renderer::Source* Renderer::getSource(const Project& p, const Clip& c) {
         } else {
             s->nw = mi.width; s->nh = mi.height; s->fps = mi.fps > 1 ? mi.fps : 30;
             s->vd = std::make_unique<VideoDecoder>();
-            if (!mi.hasVideo || !s->vd->open(path, maxW, maxH, decoderThreads)) s->failed = true;
+            if (!mi.hasVideo || !s->vd->open(path, maxW, maxH, decoderThreads, useProxies)) s->failed = true;
         }
     }
     s->lastUse = nowSec();

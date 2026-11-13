@@ -889,7 +889,9 @@ std::vector<std::string> validateProject(const Project& p) {
                 else if (!fileExists(mp)) w.push_back(tag + "media not found: " + mp);
                 else if (c.type != ClipType::Image) {
                     MediaInfo mi = probeMedia(mp);
-                    if (!mi.ok) w.push_back(tag + "cannot decode media: " + mi.error);
+                    if (!mi.ok && needsCompat(mp)) w.push_back(tag + "format not decodable by Windows: run `vedit prepare <project>` (makes a compatible copy)");
+                    else if (!mi.ok) w.push_back(tag + "cannot decode media: " + mi.error);
+                    else if (needsCompat(mp)) w.push_back(tag + "codec not decodable by Windows: run `vedit prepare <project>` (makes a compatible copy)");
                     else {
                         double need = c.in + c.duration * c.speed;
                         if (need > mi.duration + 0.1)

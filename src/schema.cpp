@@ -45,9 +45,48 @@ Tracks: "kind" video|audio, optional "muted", "hidden". Clips on one track must 
  bg "#00000099" (rounded box)  stroke "#000000"  stroke_width 0  shadow false
  default y for new text = 0.85 (lower third). Colours: #rgb #rrggbb #rrggbbaa or names.
 ### color clips ("type":"color")   fill "#202020"  — solid background/cards
+
+## Editing & picture fields (video/image clips unless noted)
+ flip_h / flip_v  false     mirror;  rotate 90° = "rotation":90
+ freeze    false            hold the frame at `in` for the whole clip (op "freeze" inserts one)
+ reverse   false            play backwards (audio too)
+ keyframes.speed [[0,1],[1,0.3,"ease"],[2,1]]   speed ramp (speed_preset op makes good ones)
+ keep_pitch true            time-stretch keeps the voice pitch when speed != 1
+ group     "g1"             clips with the same group move together in the GUI
+ background_fill ""|blur|color   fill the frame behind the clip: "blur" = blurred copy (vertical video
+           from horizontal); background_blur 0..1 (0.6); background_color "#000"
+ blend     normal | multiply | screen | overlay | add | lighten | darken | soft_light | difference
+ chroma    true | {"color":"#00d000","similarity":0.25,"smoothness":0.08,"spill":0.6}   green/blue screen
+ mask      "circle" | {"type":"rect|circle|line|band","x":0.5,"y":0.5,"w":0.6,"h":0.6,"rotation":0,
+           "feather":0.03,"round":0,"invert":false}   x,y,w,h = fractions of the clip; line = half-plane
+ temperature -1..1  tint -1..1  hue -180..180  highlights -1..1  shadows -1..1  vignette -1..1  sharpen 0..2
+ curve     [[0.25,0.18],[0.75,0.82]]   tone curve points (in,out) 0..1 (that one = S-contrast)
+ lut       "looks/teal.cube"  lut_mix 1     3D LUT (.cube)
+ stabilize {"strength":0.6}   data is filled by `vedit stabilize p.json <clip>` (analysis, needs the clip)
+### effect clips ("type":"effect") — adjustment layer: processes everything on tracks BELOW it
+ effect    shake | zoom_pulse | blur | rgb_split | glitch | vhs | flash | pixelate | letterbox | invert
+           | grain | vignette | mirror        intensity 0.5 (0..1.5)   fx_speed 1
+### shape clips ("type":"shape") — stickers/callouts
+ shape     arrow | circle | ring | rect | star | heart | triangle | check | cross | line | bubble
+ width 300  height 300 (canvas px)  fill "#ffd60a"  stroke "#000"  stroke_width 0   (+ x y scale rotation)
+### project "markers": [{"t":12.5,"label":"drop","color":"#ffd60a"}]   (op "marker")
+
+## Media formats, proxies, export
+ Any format ffmpeg reads works: files Windows can't decode (MKV/WebM/VP9/AV1/ProRes/FFV1...) are converted
+ once to a cached H.264 copy (%LOCALAPPDATA%\VEdit\cache) by `vedit add` / `render` / `frame` / `prepare`;
+ the project keeps the original path. `vedit prepare p.json` also makes 720p preview proxies for >1080p video
+ (GUI playback only; export always reads the originals).
+ Export: `vedit render p.json out.mp4` uses the GPU (NVENC / Quick Sync / AMF) when available, else CPU.
+ --codec h264|hevc|av1|prores|vp9   --hw auto|gpu|cpu   --transparent (.mov ProRes 4444 / .webm VP9 alpha;
+ empty canvas areas become transparent)   `vedit encoders` lists working GPU encoders.
 )"
 R"(
 ## Batch operations:  vedit apply project.json ops.json   (or pipe JSON to `vedit apply p.json -`)
+Editing extras: {"op":"freeze","id":"c1","at":3.2,"duration":2}  {"op":"detach_audio","id":"c1"}
+ {"op":"speed_preset","id":"c1","preset":"montage|hero|bullet|jump|flash_in|flash_out"}
+ {"op":"marker","at":12.5,"label":"drop"} ("remove":true deletes)
+ {"op":"effect","effect":"glitch","start":4,"duration":1,"intensity":0.8}
+ {"op":"shape","shape":"arrow","start":2,"duration":3,"width":400,"height":220,"fill":"#ffd60a","x":0.3,"y":0.4}
 All ops run on a copy; if any fails nothing is saved. Array or {"ops":[...]}.
  {"op":"add",  "src":"a.mp4", "track":"V1", "start":0, "in":2, "duration":4, "id":"intro", ...any clip fields}
      start omitted = append at end of track; "ripple":true shifts later clips on that track.
