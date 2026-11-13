@@ -2,6 +2,7 @@
 #include "export.hpp"
 #include "audio.hpp"
 #include "subtitles.hpp"
+#include "tracker.hpp"
 #include <windows.h>
 #include <shellapi.h>
 #include <cstdio>
@@ -38,6 +39,12 @@ SPEECH (word-accurate, offline: whisper.cpp; first run: vedit setup-whisper [--m
   vedit transcribe <media> [--lang auto|ru|en] [--model turbo|small] [--json]   words with exact start/end
   vedit subtitles <p> [--words 1] [--style classic|yellow|box|neon|minimal] [--upper] [--position bottom|center|top]
                   [--anim pop|fade|none] [--clips c1,c2] [--lang ru]   one-word captions synced to speech (track SUB)
+TRACKING (VitTrack + re-detection + bidirectional anchors; first run: vedit setup-tracker)
+  vedit track  <p> <videoClip> --at <s> --box x,y,w,h [--tracker objN]   track object (box in canvas px at time s);
+                                    repeat with --tracker objN at another time to add a correction anchor
+  vedit attach <p> <clip> <objN> [--scale] [--offset dx,dy]   clip follows the object (offset in object sizes,
+                                    e.g. --offset 0,-0.8 = just above it)
+  vedit camera <p> <videoClip> <objN|none> [--zoom 2] [--smooth 0.3]   camera keeps the object centred
 RENDER
   vedit render <p> <out.mp4|.mov|.mkv|.webm|.gif|.mp3|.wav> [--crf 20] [--preset medium]
                [--encoder libx264|h264_nvenc|hevc_nvenc|libx265] [--width W] [--from S] [--to S]
@@ -248,6 +255,13 @@ int main(int argc, char** argv) {
         printf("ok: %s\n    model %s\n", ws.cli.c_str(), ws.model.c_str());
         return 0;
     }
+    if (cmd == "setup-tracker") {
+        int last = -1;
+        bool ok = installTracker([&](double f, const std::string& s) { int pc = (int)(f * 100); if (pc != last && pc % 5 == 0) { fprintf(stderr, "%3d%%  %s\n", pc, s.c_str()); last = pc; } return true; }, err);
+        if (!ok) return fail(err);
+        printf("ok: tracker installed in %s\\tracker\n", exeDir().c_str());
+        return 0;
+    }
     if (cmd == "transcribe") {
         if (!need(1, "transcribe <media> [--lang auto|ru|en|...] [--model turbo|small|path] [--json] [--no-cache]")) return 2;
         TranscribeOptions o;
@@ -274,6 +288,18 @@ int main(int argc, char** argv) {
         } else {
             printf("# language: %s, %zu words (start end word)\n", lang.c_str(), words.size());
             for (auto& w : words) printf("%8.3f %8.3f  %s\n", w.start, w.end, w.text.c_str());
+        }
+        return 0;
+    }
+    if (cmd == "_frames") {  // internal: dump decoded frames sequentially (for timestamp debugging)
+        VideoDecoder dec;
+        if (!dec.open(absPath(a.pos[0]), (int)a.num("--w", 1280), (int)a.num("--h", 720))) return fail("open");
+        int n = (int)a.num("--n", 8); double fps = a.num("--fps", 30), start = a.num("--start", 0);
+        for (int i = 0; i < n; i++) {
+            const Frame* f = dec.frameAt(start + (i + 0.5) / fps);
+            if (!f) break;
+            std::string out = a.flag("--out") + std::to_string(i) + ".png";
+            savePNG(out, *f);
         }
         return 0;
     }
@@ -396,6 +422,94 @@ int main(int argc, char** argv) {
         std::vector<std::string> log;
         if (!ops::apply(p, ops, log, err)) return fail(err + " (nothing was changed)");
         for (auto& l : log) printf("%s\n", l.c_str());
+        return saveP(p);
+    }
+    if (cmd == "track") {
+        if (!need(2, "track <project> <clipId> --at <timeline s> --box x,y,w,h [--source] [--tracker objN] [--name text]")) return 2;
+        if (!loadP(a.pos[0], p)) return 1;
+        Clip* c = p.findClip(a.pos[1]);
+        if (!c || c->type != ClipType::Video) return fail("clip '" + a.pos[1] + "' is not a video clip");
+        double at = a.num("--at", c->start);
+        std::string bs = a.flag("--box");
+        double bx, by, bw, bh;
+        if (sscanf(bs.c_str(), "%lf,%lf,%lf,%lf", &bx, &by, &bw, &bh) != 4) return fail("--box x,y,w,h required (canvas pixels: top-left x,y + size; or with --source: normalised centre cx,cy,w,h of the source frame)");
+        TrackAnchor an;
+        if (a.has("--source")) { an.box = {bx, by, bw, bh}; an.t = c->in + (at - c->start) * c->speed; }
+        else {
+            Timeline tl = Timeline::build(p);
+            const Layer* L = nullptr;
+            for (auto& l : tl.visual) if (l.clip->id == c->id) L = &l;
+            if (!L) return fail("clip is hidden");
+            at = std::clamp(at, c->start, c->end() - 1e-3);
+            LayerState s = Timeline::eval(*L, at);
+            double u0, v0, u1, v1, uc, vc;
+            canvasToSource(*L, s, bx, by, u0, v0);
+            canvasToSource(*L, s, bx + bw, by + bh, u1, v1);
+            canvasToSource(*L, s, bx + bw / 2, by + bh / 2, uc, vc);
+            an.box = {uc, vc, std::fabs(u1 - u0), std::fabs(v1 - v0)};
+            an.t = s.srcTime;
+        }
+        std::string id = a.flag("--tracker");
+        ObjTrack* o = id.empty() ? nullptr : p.findObjTrack(id);
+        if (!id.empty() && !o) return fail("no tracker '" + id + "'");
+        if (!o) {
+            ObjTrack nt; nt.id = p.newObjTrackId(); nt.clip = c->id; nt.name = a.flag("--name");
+            p.objTracks.push_back(nt);
+            o = &p.objTracks.back();
+        }
+        o->anchors.erase(std::remove_if(o->anchors.begin(), o->anchors.end(), [&](const TrackAnchor& x) { return std::fabs(x.t - an.t) < 0.02; }), o->anchors.end());
+        o->anchors.push_back(an);
+        std::sort(o->anchors.begin(), o->anchors.end(), [](const TrackAnchor& x, const TrackAnchor& y) { return x.t < y.t; });
+        id = o->id;
+        bool tty = _isatty(_fileno(stderr));
+        int last = -1;
+        double t0 = nowSec();
+        bool ok = runProjectTrack(p, id, [&](double f, const std::string& s) {
+            int pc = (int)(f * 100);
+            if (pc != last && (tty || pc % 10 == 0)) { fprintf(stderr, tty ? "\r%3d%% %s   " : "%d%% %s\n", pc, s.c_str()); last = pc; }
+            return true;
+        }, err);
+        if (tty) fprintf(stderr, "\n");
+        if (!ok) return fail(err);
+        o = p.findObjTrack(id);
+        int lostN = 0; double cs = 0;
+        for (auto& q : o->pts) { if (q.conf <= 0) lostN++; cs += q.conf; }
+        printf("tracker %s: %zu frames, %zu anchor(s), mean confidence %.2f, uncertain frames %d, %.1fs\n", id.c_str(), o->pts.size(), o->anchors.size(),
+               o->pts.empty() ? 0.0 : cs / o->pts.size(), lostN, nowSec() - t0);
+        return saveP(p);
+    }
+    if (cmd == "attach") {
+        if (!need(3, "attach <project> <clipId> <trackerId> [--scale] [--offset dx,dy]   (clip keeps its current offset from the object)")) return 2;
+        if (!loadP(a.pos[0], p)) return 1;
+        Clip* c = p.findClip(a.pos[1]);
+        const ObjTrack* o = p.findObjTrack(a.pos[2]);
+        if (!c || !o) return fail("no such clip or tracker");
+        if (!isVisual(c->type)) return fail("only visual clips can be attached");
+        Timeline tl = Timeline::build(p);
+        double t = std::clamp(c->start, 0.0, tl.duration);
+        double X, Y, sz;
+        if (!objectOnCanvas(tl, *o, t, X, Y, sz)) return fail("tracked object is not visible at the clip's start");
+        double W = p.settings.width, H = p.settings.height;
+        c->followTrack = o->id;
+        if (a.has("--offset")) { double dx, dy; if (sscanf(a.flag("--offset").c_str(), "%lf,%lf", &dx, &dy) == 2) { c->followDx = dx; c->followDy = dy; } }
+        else { c->followDx = (c->x.at(0) * W - X) / std::max(1.0, sz); c->followDy = (c->y.at(0) * H - Y) / std::max(1.0, sz); }
+        c->followScale = a.has("--scale");
+        c->followRef = sz / H;
+        printf("attached %s to %s (offset %s, %s)\n", c->id.c_str(), o->id.c_str(), (fmtNum(c->followDx) + "," + fmtNum(c->followDy)).c_str(), c->followScale ? "scales with object" : "fixed size");
+        return saveP(p);
+    }
+    if (cmd == "camera") {
+        if (!need(3, "camera <project> <videoClipId> <trackerId|none> [--zoom 2] [--smooth 0.3] [--allow-borders]")) return 2;
+        if (!loadP(a.pos[0], p)) return 1;
+        Clip* c = p.findClip(a.pos[1]);
+        if (!c || c->type != ClipType::Video) return fail("not a video clip");
+        if (a.pos[2] == "none") { c->camTrack.clear(); printf("camera follow off\n"); return saveP(p); }
+        if (!p.findObjTrack(a.pos[2])) return fail("no tracker '" + a.pos[2] + "'");
+        c->camTrack = a.pos[2];
+        c->camZoom = a.num("--zoom", 2.0);
+        c->camSmooth = a.num("--smooth", 0.3);
+        c->camInside = !a.has("--allow-borders");
+        printf("camera follows %s (zoom %s)\n", c->camTrack.c_str(), fmtNum(c->camZoom).c_str());
         return saveP(p);
     }
     if (cmd == "subtitles" || cmd == "captions") {

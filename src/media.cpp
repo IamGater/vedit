@@ -48,7 +48,8 @@ static HRESULT createReader(const std::string& path, bool videoProcessing, IMFSo
     MFCreateAttributes(&attr, 3);
     if (videoProcessing) attr->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
     attr->SetUINT32(MF_READWRITE_DISABLE_CONVERTERS, FALSE);
-    attr->SetUINT32(MF_LOW_LATENCY, TRUE);  // smaller decoder queues -> less RAM
+    // NOTE: MF_LOW_LATENCY / AVLowLatencyMode must stay off: with B-frames they make the H.264 decoder
+    // emit frames with wrong timestamps (verified: 3-frame offsets).
     return MFCreateSourceReaderFromURL(widen(path).c_str(), attr, out);
 }
 
@@ -147,7 +148,7 @@ static void tuneDecoder(IMFSourceReader* r, int threads) {
         Com<IMFAttributes> ta;
         if (SUCCEEDED(t->GetAttributes(&ta))) {
             if (threads > 0) ta->SetUINT32(CODECAPI_AVDecNumWorkerThreads, (UINT32)threads);
-            ta->SetUINT32(CODECAPI_AVLowLatencyMode, TRUE);
+
         }
     }
 }
@@ -213,6 +214,13 @@ bool VideoDecoder::openImpl(const std::string& path, int maxW, int maxH, int thr
 // read the first frame: establishes the time origin and gives an instant first picture
 bool VideoDecoder::readFirst() {
     IMFSourceReader* r = d->r;
+    // Media Foundation stamps samples differently on the initial read than after a seek (B-frame / edit-list
+    // handling): seek to 0 first so the time origin matches every later seek.
+    {
+        PROPVARIANT v; InitPropVariantFromInt64(0, &v);
+        r->SetCurrentPosition(GUID_NULL, v);
+        PropVariantClear(&v);
+    }
     for (int guard = 0; guard < 50; guard++) {
         DWORD idx, flags = 0; LONGLONG ts = 0;
         Com<IMFSample> s;
@@ -221,6 +229,7 @@ bool VideoDecoder::readFirst() {
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM) return false;
         if (!s) continue;
         d->t0 = ts / 1e7;
+        if (getenv("VEDIT_DEBUG_PTS")) fprintf(stderr, "[video] first sample raw %.4f\n", d->t0);
         LONGLONG sd = 0; s->GetSampleDuration(&sd);
         if (!convert(s.p)) return false;
         curPts = 0; curEnd = sd > 0 ? sd / 1e7 : 1.0 / d->fps;
@@ -331,6 +340,7 @@ bool VideoDecoder::readUntil(double t) {
         if (!s) continue;
         LONGLONG sd = 0; s->GetSampleDuration(&sd);
         double pts = ts / 1e7 - d->t0, dur = sd > 0 ? sd / 1e7 : 1.0 / d->fps;
+        if (getenv("VEDIT_DEBUG_PTS")) fprintf(stderr, "[video] want %.4f got pts %.4f dur %.4f raw %.4f\n", t, pts, dur, ts / 1e7);
         if (pts + dur > t + 1e-4) {
             if (!convert(s.p)) return false;
             curPts = pts; curEnd = pts + dur;

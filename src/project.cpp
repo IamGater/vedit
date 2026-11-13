@@ -148,6 +148,26 @@ bool clipFromJson(const Json& j, Clip& c, std::string& err) {
     if (j.has("transition")) effectFromJson(j["transition"], c.transition, 0.5);
     if (j.has("anim_in")) effectFromJson(j["anim_in"], c.animIn, 0.4);
     if (j.has("anim_out")) effectFromJson(j["anim_out"], c.animOut, 0.4);
+    if (j.has("follow")) {
+        const Json& f = j["follow"];
+        if (f.isNull() || (f.isStr() && f.str().empty())) c.followTrack.clear();
+        else if (f.isStr()) c.followTrack = f.str();
+        else {
+            c.followTrack = f.get("tracker", c.followTrack.c_str());
+            c.followDx = f.get("dx", c.followDx); c.followDy = f.get("dy", c.followDy);
+            c.followScale = f.getBool("scale", c.followScale); c.followRef = f.get("ref", c.followRef);
+        }
+    }
+    if (j.has("camera")) {
+        const Json& f = j["camera"];
+        if (f.isNull() || (f.isStr() && f.str().empty())) c.camTrack.clear();
+        else if (f.isStr()) c.camTrack = f.str();
+        else {
+            c.camTrack = f.get("tracker", c.camTrack.c_str());
+            c.camZoom = f.get("zoom", c.camZoom); c.camSmooth = f.get("smooth", c.camSmooth);
+            c.camInside = f.getBool("inside", c.camInside);
+        }
+    }
     c.text = j.get("text", c.text.c_str());
     c.font = j.get("font", c.font.c_str());
     c.align = j.get("align", c.align.c_str());
@@ -210,6 +230,16 @@ Json clipToJson(const Clip& c) {
     auto putk = [&](const char* k, const Anim& a) { if (a.animated()) kf[k] = keysToJson(a); };
     putk("x", c.x); putk("y", c.y); putk("scale", c.scale); putk("rotation", c.rotation); putk("opacity", c.opacity); putk("volume", c.vol);
     if (kf.size()) j["keyframes"] = kf;
+    if (!c.followTrack.empty()) {
+        Json f = Json::object(); f["tracker"] = c.followTrack; f["dx"] = c.followDx; f["dy"] = c.followDy;
+        if (c.followScale) { f["scale"] = true; f["ref"] = c.followRef; }
+        j["follow"] = f;
+    }
+    if (!c.camTrack.empty()) {
+        Json f = Json::object(); f["tracker"] = c.camTrack; f["zoom"] = c.camZoom; f["smooth"] = c.camSmooth;
+        if (!c.camInside) f["inside"] = false;
+        j["camera"] = f;
+    }
     if (!c.note.empty()) j["note"] = c.note;
     return j;
 }
@@ -236,6 +266,23 @@ Json Project::toJson() const {
         tr.push(tj);
     }
     j["tracks"] = tr;
+    if (!objTracks.empty()) {
+        Json arr = Json::array();
+        auto r4 = [](double v) { return std::round(v * 10000) / 10000; };
+        for (auto& o : objTracks) {
+            Json oj = Json::object();
+            oj["id"] = o.id; oj["clip"] = o.clip;
+            if (!o.name.empty()) oj["name"] = o.name;
+            Json an = Json::array();
+            for (auto& a : o.anchors) { Json e = Json::array(); e.push(r4(a.t)); e.push(r4(a.box.cx)); e.push(r4(a.box.cy)); e.push(r4(a.box.w)); e.push(r4(a.box.h)); an.push(e); }
+            oj["anchors"] = an;
+            Json pts = Json::array();
+            for (auto& q : o.pts) { Json e = Json::array(); e.push(r4(q.t)); e.push(r4(q.cx)); e.push(r4(q.cy)); e.push(r4(q.w)); e.push(r4(q.h)); e.push(std::round(q.conf * 100) / 100); pts.push(e); }
+            oj["points"] = pts;
+            arr.push(oj);
+        }
+        j["trackers"] = arr;
+    }
     if (!media.empty()) {
         Json m = Json::array();
         for (auto& s : media) m.push(s);
@@ -289,6 +336,18 @@ bool Project::fromJson(const Json& j, std::string& err) {
     }
     settings = st;
     tracks = std::move(tr);
+    objTracks.clear();
+    for (auto& oj : j["trackers"].items()) {
+        ObjTrack o;
+        o.id = oj.get("id", ""); o.clip = oj.get("clip", ""); o.name = oj.get("name", "");
+        for (auto& a : oj["anchors"].items()) o.anchors.push_back({a[(size_t)0].num(), {a[(size_t)1].num(), a[(size_t)2].num(), a[(size_t)3].num(), a[(size_t)4].num()}});
+        for (auto& q : oj["points"].items()) {
+            TrackPoint tp; tp.t = q[(size_t)0].num(); tp.cx = (float)q[(size_t)1].num(); tp.cy = (float)q[(size_t)2].num();
+            tp.w = (float)q[(size_t)3].num(); tp.h = (float)q[(size_t)4].num(); tp.conf = (float)q[(size_t)5].num(1);
+            o.pts.push_back(tp);
+        }
+        if (!o.id.empty()) objTracks.push_back(o);
+    }
     media.clear();
     for (auto& m : j["media"].items()) if (m.isStr()) media.push_back(m.str());
     sortClips();
@@ -320,6 +379,13 @@ Clip* Project::findClip(const std::string& id, int* ti) {
     return nullptr;
 }
 const Clip* Project::findClip(const std::string& id, int* ti) const { return const_cast<Project*>(this)->findClip(id, ti); }
+ObjTrack* Project::findObjTrack(const std::string& id) {
+    for (auto& o : objTracks) if (o.id == id) return &o;
+    return nullptr;
+}
+std::string Project::newObjTrackId() const {
+    for (int n = 1;; n++) { std::string id = "obj" + std::to_string(n); if (!findObjTrack(id)) return id; }
+}
 Track* Project::findTrack(const std::string& id) {
     for (auto& t : tracks) if (t.id == id) return &t;
     return nullptr;
@@ -464,14 +530,128 @@ Timeline Timeline::build(const Project& p) {
         }
         for (auto& L : layers) {
             tl.duration = std::max(tl.duration, L.clip->end());
+            L.canvasW = p.settings.width; L.canvasH = p.settings.height;
+            const Clip& c = *L.clip;
+            if (c.type == ClipType::Video || c.type == ClipType::Image) {
+                MediaInfo mi = probeMedia(p.mediaPath(c));
+                L.nativeW = mi.width; L.nativeH = mi.height;
+            } else if (c.type == ClipType::Color) { L.nativeW = p.settings.width; L.nativeH = p.settings.height; }
+            if (!c.camTrack.empty() && c.type == ClipType::Video) {
+                if (const ObjTrack* ot = p.findObjTrack(c.camTrack); ot && !ot->pts.empty()) {
+                    L.cam = ot;
+                    // smoothed camera path (confidence-weighted gaussian, sigma grows with "smooth")
+                    double sig = 0.04 + std::clamp(c.camSmooth, 0.0, 1.0) * 0.8;
+                    auto path = std::make_shared<std::vector<TrackPoint>>(ot->pts);
+                    const auto& src = ot->pts;
+                    size_t lo = 0;
+                    for (size_t i = 0; i < src.size(); i++) {
+                        double t0 = src[i].t;
+                        while (lo < src.size() && src[lo].t < t0 - 3 * sig) lo++;
+                        double sw = 0, sx = 0, sy = 0, sw2 = 0, sh2 = 0;
+                        for (size_t k = lo; k < src.size() && src[k].t <= t0 + 3 * sig; k++) {
+                            double d = (src[k].t - t0) / sig;
+                            double w = std::exp(-0.5 * d * d) * (0.05 + src[k].conf);
+                            sw += w; sx += w * src[k].cx; sy += w * src[k].cy; sw2 += w * src[k].w; sh2 += w * src[k].h;
+                        }
+                        if (sw > 0) { (*path)[i].cx = (float)(sx / sw); (*path)[i].cy = (float)(sy / sw); (*path)[i].w = (float)(sw2 / sw); (*path)[i].h = (float)(sh2 / sw); }
+                    }
+                    L.camPath = path;
+                }
+            }
             if (!tr.hidden && isVisual(L.clip->type) && !tr.audio) tl.visual.push_back(L);
             if (!tr.muted && L.clip->hasAudio()) tl.audio.push_back(L);
         }
     }
+    // attachments: link layers to the layer that shows the tracked object (vectors are final now)
+    for (auto& L : tl.visual) {
+        const Clip& c = *L.clip;
+        if (c.followTrack.empty()) continue;
+        const ObjTrack* ot = p.findObjTrack(c.followTrack);
+        if (!ot || ot->pts.empty()) continue;
+        for (auto& S : tl.visual) if (S.clip->id == ot->clip && &S != &L) { L.follow = ot; L.followSrc = &S; break; }
+    }
     return tl;
 }
 
-LayerState Timeline::eval(const Layer& L, double t) {
+bool ObjTrack::sample(double t, TrackPoint& out) const {
+    if (pts.empty()) return false;
+    if (t <= pts.front().t) { out = pts.front(); return true; }
+    if (t >= pts.back().t) { out = pts.back(); return true; }
+    size_t lo = 0, hi = pts.size() - 1;
+    while (hi - lo > 1) { size_t m = (lo + hi) / 2; if (pts[m].t <= t) lo = m; else hi = m; }
+    const TrackPoint& a = pts[lo]; const TrackPoint& b = pts[hi];
+    float f = (float)((t - a.t) / std::max(1e-9, b.t - a.t));
+    out.t = t;
+    out.cx = a.cx + (b.cx - a.cx) * f; out.cy = a.cy + (b.cy - a.cy) * f;
+    out.w = a.w + (b.w - a.w) * f; out.h = a.h + (b.h - a.h) * f;
+    out.conf = std::min(a.conf, b.conf);
+    return true;
+}
+
+static void cropOf(const Clip& c, double& cl, double& ct, double& cwf, double& chf) {
+    cl = std::clamp(c.cropL, 0.0, 0.95); ct = std::clamp(c.cropT, 0.0, 0.95);
+    double cr = std::clamp(c.cropR, 0.0, 0.95), cb = std::clamp(c.cropB, 0.0, 0.95);
+    if (cl + cr > 0.98) cr = 0.98 - cl;
+    if (ct + cb > 0.98) cb = 0.98 - ct;
+    cwf = 1 - cl - cr; chf = 1 - ct - cb;
+}
+
+bool layerDisplaySize(const Layer& L, double scale, double& dw, double& dh) {
+    const Clip& c = *L.clip;
+    if (L.nativeW <= 0 || L.nativeH <= 0) return false;
+    double W = L.canvasW, H = L.canvasH;
+    double cl, ct, cwf, chf; cropOf(c, cl, ct, cwf, chf);
+    double cw = L.nativeW * cwf, ch = L.nativeH * chf;
+    double sx = 1, sy = 1;
+    std::string fit = c.type == ClipType::Color ? std::string("stretch") : c.fit;
+    if (fit == "cover" || fit == "fill") sx = sy = std::max(W / cw, H / ch);
+    else if (fit == "stretch") { sx = W / cw; sy = H / ch; }
+    else if (fit == "none") sx = sy = 1;
+    else sx = sy = std::min(W / cw, H / ch);
+    dw = cw * sx * scale; dh = ch * sy * scale;
+    return true;
+}
+
+void sourceToCanvas(const Layer& L, const LayerState& s, double u0, double v0, double& X, double& Y) {
+    double dw, dh;
+    if (!layerDisplaySize(L, s.scale, dw, dh)) { X = s.x * L.canvasW; Y = s.y * L.canvasH; return; }
+    double cl, ct, cwf, chf; cropOf(*L.clip, cl, ct, cwf, chf);
+    double u = (u0 - cl) / cwf, v = (v0 - ct) / chf;
+    double lx = (u - 0.5) * dw, ly = (v - 0.5) * dh;
+    double r = s.rotation * 3.14159265358979 / 180.0, cs = std::cos(r), sn = std::sin(r);
+    X = s.x * L.canvasW + lx * cs - ly * sn;
+    Y = s.y * L.canvasH + lx * sn + ly * cs;
+}
+
+void canvasToSource(const Layer& L, const LayerState& s, double X, double Y, double& u0, double& v0) {
+    double dw, dh;
+    if (!layerDisplaySize(L, s.scale, dw, dh) || dw <= 0 || dh <= 0) { u0 = v0 = 0.5; return; }
+    double cl, ct, cwf, chf; cropOf(*L.clip, cl, ct, cwf, chf);
+    double r = s.rotation * 3.14159265358979 / 180.0, cs = std::cos(r), sn = std::sin(r);
+    double dx = X - s.x * L.canvasW, dy = Y - s.y * L.canvasH;
+    double lx = dx * cs + dy * sn, ly = -dx * sn + dy * cs;
+    u0 = cl + (lx / dw + 0.5) * cwf;
+    v0 = ct + (ly / dh + 0.5) * chf;
+}
+
+bool objectOnCanvas(const Timeline& tl, const ObjTrack& tr, double t, double& X, double& Y, double& size) {
+    for (auto& S : tl.visual) {
+        if (S.clip->id != tr.clip) continue;
+        double ts = std::clamp(t, S.start, std::max(S.start, S.end - 1e-6));
+        LayerState ss = Timeline::eval(S, ts);
+        TrackPoint tp;
+        if (!tr.sample(ss.srcTime, tp)) return false;
+        sourceToCanvas(S, ss, tp.cx, tp.cy, X, Y);
+        double dw, dh, cl, ct, cwf, chf;
+        cropOf(*S.clip, cl, ct, cwf, chf);
+        if (!layerDisplaySize(S, ss.scale, dw, dh)) return false;
+        size = std::sqrt(std::max(1e-9, (double)tp.w * dw / cwf * (double)tp.h * dh / chf));
+        return true;
+    }
+    return false;
+}
+
+LayerState Timeline::eval(const Layer& L, double t, int depth) {
     const Clip& c = *L.clip;
     double lt = t - c.start;
     LayerState s;
@@ -486,6 +666,51 @@ LayerState Timeline::eval(const Layer& L, double t) {
     s.wipeT = L.env(EnvKind::WipeU, lt); s.wipeB = L.env(EnvKind::WipeD, lt);
     s.reveal = std::clamp(L.env(EnvKind::Reveal, lt), 0.0, 1.0);
     s.srcTime = c.in + lt * c.speed;
+    // camera follow: move/zoom this clip so the tracked object stays in the centre
+    if (L.cam && L.camPath && !L.camPath->empty()) {
+        const auto& P = *L.camPath;
+        TrackPoint tp;
+        double st = s.srcTime;
+        if (st <= P.front().t) tp = P.front();
+        else if (st >= P.back().t) tp = P.back();
+        else {
+            size_t lo = 0, hi = P.size() - 1;
+            while (hi - lo > 1) { size_t m = (lo + hi) / 2; if (P[m].t <= st) lo = m; else hi = m; }
+            float f = (float)((st - P[lo].t) / std::max(1e-9, P[hi].t - P[lo].t));
+            tp.cx = P[lo].cx + (P[hi].cx - P[lo].cx) * f; tp.cy = P[lo].cy + (P[hi].cy - P[lo].cy) * f;
+        }
+        s.scale *= std::max(0.1, c.camZoom);
+        double dw, dh;
+        if (layerDisplaySize(L, s.scale, dw, dh)) {
+            double cl, ct, cwf, chf; cropOf(c, cl, ct, cwf, chf);
+            double u = (tp.cx - cl) / cwf, v = (tp.cy - ct) / chf;
+            double W = L.canvasW, H = L.canvasH;
+            double x = 0.5 - (u - 0.5) * dw / W, y = 0.5 - (v - 0.5) * dh / H;
+            if (c.camInside) {
+                x = dw >= W ? std::clamp(x, 1 - dw / (2 * W), dw / (2 * W)) : 0.5;
+                y = dh >= H ? std::clamp(y, 1 - dh / (2 * H), dh / (2 * H)) : 0.5;
+            }
+            s.x = x + L.env(EnvKind::DX, lt); s.y = y + L.env(EnvKind::DY, lt);
+        }
+    }
+    // attached to an object: follow its position on the canvas (+ offset)
+    if (L.follow && L.followSrc && depth < 4) {
+        const Layer& S = *L.followSrc;
+        double ts = std::clamp(t, S.start, std::max(S.start, S.end - 1e-6));
+        LayerState ss = eval(S, ts, depth + 1);
+        TrackPoint tp;
+        if (L.follow->sample(ss.srcTime, tp)) {
+            double X, Y;
+            sourceToCanvas(S, ss, tp.cx, tp.cy, X, Y);
+            // offsets are in units of the object's size, so "above the object" stays above it when it grows/shrinks
+            double szPx = 0, dw, dh, cl, ct, cwf, chf;
+            cropOf(*S.clip, cl, ct, cwf, chf);
+            if (layerDisplaySize(S, ss.scale, dw, dh)) szPx = std::sqrt(std::max(1e-9, (double)tp.w * dw / cwf * (double)tp.h * dh / chf));
+            s.x = (X + c.followDx * szPx) / L.canvasW + L.env(EnvKind::DX, lt);
+            s.y = (Y + c.followDy * szPx) / L.canvasH + L.env(EnvKind::DY, lt);
+            if (c.followScale && c.followRef > 0 && szPx > 0) s.scale *= (szPx / L.canvasH) / c.followRef;
+        }
+    }
     return s;
 }
 

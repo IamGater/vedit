@@ -30,6 +30,21 @@ Run `vedit schema` for the complete format + operation reference (always up to d
   track `SUB` (note `"auto-subtitle"`); re-running replaces them, transcripts are cached so restyling is instant.
 - First use needs the recogniser: `vedit setup-whisper --model turbo` (or `small` for speed).
 
+## Object tracking (camera follow / stick text to an object)
+
+1. Find the object: `vedit frame p.json 2.0 f.png --width 1280` (use the project's canvas width so pixel
+   coordinates match), look at the PNG, pick a box `x,y,w,h` (top-left + size, canvas pixels).
+2. `vedit track p.json <videoClip> --at 2.0 --box 610,300,140,160` → prints `tracker obj1` + confidence.
+   Check it: attach a marker text and look at a contact sheet. If it drifts at time T, add a correction anchor:
+   `vedit track p.json <videoClip> --tracker obj1 --at T --box ...` (re-tracks with both anchors).
+3. Use it:
+   - `vedit camera p.json <videoClip> obj1 --zoom 2 --smooth 0.3` keeps the object centred
+     (`none` turns it off; `--allow-borders` lets black edges appear).
+   - `vedit attach p.json <clip> obj1 --offset 0,-0.8 [--scale]` makes any visual clip follow the object;
+     the offset is in object sizes (0,-0.8 = just above it).
+JSON: project `"trackers":[{"id","clip","anchors","points"}]`; clip `"camera":{"tracker","zoom","smooth","inside"}`
+and `"follow":{"tracker","dx","dy","scale","ref"}`. Positions are computed live, so moving or trimming clips keeps them in sync.
+
 ## Key rules
 
 - Times are seconds. `start` = timeline position, `in` = source in-point, `duration` = timeline length,

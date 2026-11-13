@@ -26,7 +26,18 @@ const char* clipTypeName(ClipType t);
 bool isVisual(ClipType t);
 ClipType guessTypeFromPath(const std::string& path);
 
-struct Effect { std::string type; double dur = 0.5; };  // transitions + in/out animation presets
+struct Effect { std::string type; double dur = 0.5; };
+
+// ---- object tracking data (normalised to the source video frame, times in SOURCE seconds) ----
+struct TrackBox { double cx = 0.5, cy = 0.5, w = 0.1, h = 0.1; };
+struct TrackAnchor { double t = 0; TrackBox box; };
+struct TrackPoint { double t = 0; float cx = 0.5f, cy = 0.5f, w = 0.1f, h = 0.1f, conf = 0; };
+struct ObjTrack {
+    std::string id, clip, name;
+    std::vector<TrackAnchor> anchors;
+    std::vector<TrackPoint> pts;
+    bool sample(double t, TrackPoint& out) const;  // linear interpolation, clamps to ends
+};  // transitions + in/out animation presets
 
 struct Clip {
     std::string id, src, note;
@@ -54,6 +65,14 @@ struct Clip {
     bool bold = true, italic = false, shadow = false;
     // color clip fill
     RGBA fill{0, 0, 0, 255};
+    // attach to a tracked object: position follows the object (+offset in canvas fractions)
+    std::string followTrack;
+    double followDx = 0, followDy = 0, followRef = 0;  // ref = object size (canvas fraction) at attach time
+    bool followScale = false;
+    // camera follow: this (video) clip is moved/zoomed so the tracked object stays centred
+    std::string camTrack;
+    double camZoom = 2.0, camSmooth = 0.3;
+    bool camInside = true;
 
     double end() const { return start + duration; }
     bool hasAudio() const { return (type == ClipType::Video || type == ClipType::Audio) && !mute; }
@@ -77,12 +96,16 @@ struct Project {
     Settings settings;
     std::vector<Track> tracks;  // visual tracks: later tracks are drawn on top
     std::vector<std::string> media;  // media bin (imported files, as written in clips)
+    std::vector<ObjTrack> objTracks; // tracked objects
     std::string path, dir;      // file location (dir used to resolve relative media paths)
 
     double duration() const;
     Clip* findClip(const std::string& id, int* trackIndex = nullptr);
     const Clip* findClip(const std::string& id, int* trackIndex = nullptr) const;
     Track* findTrack(const std::string& id);
+    ObjTrack* findObjTrack(const std::string& id);
+    const ObjTrack* findObjTrack(const std::string& id) const { return const_cast<Project*>(this)->findObjTrack(id); }
+    std::string newObjTrackId() const;
     std::string newClipId() const;
     std::string newTrackId(bool audio) const;
     std::string mediaPath(const Clip& c) const { return resolvePath(dir, c.src); }
@@ -107,6 +130,13 @@ struct Layer {
     int track = 0, order = 0;
     double start = 0, end = 0;  // timeline span incl. transition tail
     std::vector<Env> envs;
+    // geometry context (for tracking-driven positions)
+    double canvasW = 1920, canvasH = 1080;
+    int nativeW = 0, nativeH = 0;
+    const ObjTrack* follow = nullptr;      // object this layer is attached to
+    const Layer* followSrc = nullptr;      // layer showing that object
+    const ObjTrack* cam = nullptr;         // camera-follow track
+    std::shared_ptr<std::vector<TrackPoint>> camPath;  // smoothed path for the camera
     double env(EnvKind k, double local) const;
 };
 
@@ -122,8 +152,18 @@ struct Timeline {
     std::vector<Layer> audio;
     double duration = 0;
     static Timeline build(const Project& p);
-    static LayerState eval(const Layer& l, double t);
+    static LayerState eval(const Layer& l, double t, int depth = 0);
 };
+
+// Displayed size (canvas px) of a visual layer at a given scale; false if unknown (e.g. text).
+bool layerDisplaySize(const Layer& l, double scale, double& dw, double& dh);
+// Map a point given in normalised SOURCE coordinates of layer l (state s) to canvas pixels.
+void sourceToCanvas(const Layer& l, const LayerState& s, double u, double v, double& X, double& Y);
+// Inverse: canvas pixel -> normalised source coordinates.
+void canvasToSource(const Layer& l, const LayerState& s, double X, double Y, double& u, double& v);
+
+// Where a tracked object is on the canvas at timeline time t (pixels; size = sqrt(w*h) in canvas px).
+bool objectOnCanvas(const Timeline& tl, const ObjTrack& tr, double t, double& X, double& Y, double& size);
 
 // validation for CLI/AI: warnings (missing media, overlaps, out-of-range in/out)
 std::vector<std::string> validateProject(const Project& p);

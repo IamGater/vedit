@@ -70,6 +70,10 @@ All ops run on a copy; if any fails nothing is saved. Array or {"ops":[...]}.
  4. vedit info p.json ; vedit validate p.json
  5. vedit sheet p.json sheet.png --count 12   (look at it) ; vedit frame p.json 3.5 f.png
  6. vedit render p.json out.mp4
+Tracking: `vedit track p.json <videoClip> --at <s> --box x,y,w,h` (canvas px) creates tracker objN;
+`vedit camera p.json <videoClip> objN --zoom 2` = camera follows; `vedit attach p.json <clip> objN --offset 0,-0.8`
+= clip follows the object (offset in object sizes). Clip JSON: "camera":{"tracker","zoom","smooth","inside"},
+"follow":{"tracker","dx","dy","scale"}.
 Speech: `vedit transcribe clip.mp4 --json` gives every word with start/end (cut on words, remove filler words);
 `vedit subtitles p.json --words 1 --style classic` adds word-by-word captions (clips with note "auto-subtitle"
 on track SUB; re-running replaces them). Captions are normal text clips: restyle them with set/apply.

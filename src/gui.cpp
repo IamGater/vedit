@@ -3,6 +3,7 @@
 #include "export.hpp"
 #include "audio.hpp"
 #include "subtitles.hpp"
+#include "tracker.hpp"
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
@@ -220,6 +221,11 @@ struct App {
     std::shared_ptr<Project> subResult;
     std::string subLang = "auto", subModel = "turbo", subStyle = "classic", subPos = "bottom", subAnim = "pop", subScope = "all";
     int subWords = 1; bool subUpper = false;
+    // object tracking
+    bool trkSelect = false, trkDragging = false; std::string trkSelClip, trkAddTo; POINT trkA{}, trkB{};
+    std::thread trkThread; std::atomic<bool> trkRunning{false}, trkCancel{false}; std::atomic<double> trkProg{0};
+    std::mutex trkMx; std::string trkStage, trkError; bool trkOk = false, trkInstall = false;
+    std::shared_ptr<Project> trkResult; std::string trkResultId;
     int leftContentH = 0;
     bool editSync = false;
 } A;
@@ -568,6 +574,7 @@ static std::wstring fmtVal(double v, int mode) {
     else if (mode == 4) swprintf(b, 32, L"%.2fx", v);
     else if (mode == 5) swprintf(b, 32, L"%+d", (int)std::lround(v * 100));
     else if (mode == 6) swprintf(b, 32, L"%+d", (int)std::lround((v - 0.5) * 100));
+    else if (mode == 7) swprintf(b, 32, L"%+.2f", v);
     else swprintf(b, 32, L"%d", (int)std::lround(v));
     return b;
 }
@@ -664,10 +671,14 @@ static void sectionTitle(int x, int& y, int w, const std::wstring& t) {
     A.g.text({x, y, x + w, y + S(20)}, t, A.fUIb, C::text);
     y += S(28);
 }
-static void hint(int x, int& y, int w, const std::wstring& t, int h = 34) {
-    RECT r{x, y, x + w, y + S((float)h)};
+static void hint(int x, int& y, int w, const std::wstring& t, int = 0) {
+    // height adapts to the text (word-wrapped)
+    RECT m{0, 0, w, 0};
+    SelectObject(A.g.dc, A.fSmall);
+    DrawTextW(A.g.dc, t.c_str(), (int)t.size(), &m, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    RECT r{x, y, x + w, y + m.bottom};
     A.g.text(r, t, A.fSmall, C::text3, DT_WORDBREAK);
-    y += S((float)h) + S(4);
+    y += m.bottom + S(8);
 }
 
 // ======================= helpers on clips =======================
@@ -1267,6 +1278,116 @@ static void drawLeft() {
     }
 }
 
+// ======================= object tracking actions =======================
+static const ObjTrack* trackOfClip(const std::string& clipId) {
+    const ObjTrack* last = nullptr;
+    for (auto& o : A.proj.objTracks) if (o.clip == clipId) last = &o;
+    return last;
+}
+static bool trkProgress(double f, const std::string& s) {
+    A.trkProg = f;
+    { std::lock_guard<std::mutex> lk(A.trkMx); A.trkStage = s; }
+    PostMessageW(A.hwnd, WM_APP + 5, 0, 0);
+    return !A.trkCancel.load();
+}
+static void trkRun(std::function<void()> body) {
+    if (A.trkThread.joinable()) A.trkThread.join();
+    A.trkRunning = true; A.trkCancel = false; A.trkProg = 0; A.trkOk = false;
+    { std::lock_guard<std::mutex> lk(A.trkMx); A.trkStage.clear(); A.trkError.clear(); }
+    invalidate(0xFF);
+    A.trkThread = std::thread([body] {
+        mediaInit();
+        body();
+        A.trkRunning = false;
+        PostMessageW(A.hwnd, WM_APP + 5, 1, 0);
+    });
+}
+static void startTrackerInstall() {
+    A.trkInstall = true;
+    trkRun([] {
+        std::string err;
+        A.trkOk = installTracker(trkProgress, err);
+        std::lock_guard<std::mutex> lk(A.trkMx); A.trkError = err;
+    });
+}
+static void startTracking(const std::string& clipId, const std::string& addTo, const TrackAnchor& an) {
+    auto work = std::make_shared<Project>(A.proj);
+    std::string id = addTo;
+    ObjTrack* o = id.empty() ? nullptr : work->findObjTrack(id);
+    if (!o) {
+        ObjTrack nt; nt.id = work->newObjTrackId(); nt.clip = clipId;
+        nt.name = "Объект " + nt.id.substr(3);
+        work->objTracks.push_back(nt);
+        o = &work->objTracks.back();
+    }
+    o->anchors.erase(std::remove_if(o->anchors.begin(), o->anchors.end(), [&](const TrackAnchor& x) { return std::fabs(x.t - an.t) < 0.02; }), o->anchors.end());
+    o->anchors.push_back(an);
+    std::sort(o->anchors.begin(), o->anchors.end(), [](const TrackAnchor& x, const TrackAnchor& y) { return x.t < y.t; });
+    id = o->id;
+    A.trkInstall = false;
+    trkRun([work, id] {
+        std::string err;
+        A.trkOk = runProjectTrack(*work, id, trkProgress, err);
+        if (A.trkOk) { A.trkResult = work; A.trkResultId = id; }
+        std::lock_guard<std::mutex> lk(A.trkMx); A.trkError = err == "cancelled" ? "Отменено" : err;
+    });
+}
+static void beginTrackSelect(const std::string& clipId, const std::string& addTo) {
+    if (!trackerAvailable()) { startTrackerInstall(); return; }
+    stopPlayback();
+    Clip* c = A.proj.findClip(clipId);
+    if (!c) return;
+    if (A.playhead < c->start || A.playhead >= c->end()) seek(c->start + std::min(0.5, c->duration / 2));
+    A.trkSelect = true; A.trkDragging = false; A.trkSelClip = clipId; A.trkAddTo = addTo;
+    toast(addTo.empty() ? L"Обведите объект рамкой в плеере (Esc — отмена)" : L"Обведите объект заново в этом кадре — участок будет пересчитан");
+    invalidate(0xFF);
+}
+// attach a clip to a tracker keeping its current on-screen offset
+static void attachClip(const std::string& clipId, const std::string& trackId) {
+    Clip* c = A.proj.findClip(clipId);
+    if (!c) return;
+    if (trackId.empty()) { c->followTrack.clear(); commit(); return; }
+    const ObjTrack* o = A.proj.findObjTrack(trackId);
+    auto sn = getSnap();
+    double t = std::clamp(A.playhead, c->start, c->end() - 1e-3);
+    double X, Y, sz;
+    if (!o || !objectOnCanvas(sn->tl, *o, t, X, Y, sz)) { toast(L"Объект не виден в этот момент — поставьте курсор туда, где он есть", true); return; }
+    double lt = t - c->start;
+    c->followTrack = trackId;
+    c->followDx = (c->x.at(lt) * A.proj.settings.width - X) / std::max(1.0, sz);   // in object sizes
+    c->followDy = (c->y.at(lt) * A.proj.settings.height - Y) / std::max(1.0, sz);
+    c->followRef = sz / A.proj.settings.height;
+    c->x.keys.clear(); c->y.keys.clear();
+    commit();
+    toast(L"Клип приклеен к объекту");
+}
+static void addTextOnObject(const std::string& trackId) {
+    const ObjTrack* o = A.proj.findObjTrack(trackId);
+    if (!o) return;
+    const Clip* src = A.proj.findClip(o->clip);
+    if (!src) return;
+    std::string err;
+    double start = std::clamp(A.playhead, src->start, src->end() - 0.1);
+    std::string id = ops::addText(A.proj, "Текст", "", start, std::max(0.5, src->end() - start), err);
+    if (id.empty()) { toast(W(err), true); return; }
+    Clip* c = A.proj.findClip(id);
+    c->size = std::round(std::min(A.proj.settings.width, A.proj.settings.height) * 0.06);
+    c->strokeWidth = std::round(c->size * 0.08); c->stroke = {0, 0, 0, 255}; c->shadow = true;
+    publishSnapshot();
+    auto sn = getSnap();
+    double X, Y, sz;
+    if (objectOnCanvas(sn->tl, *o, start, X, Y, sz)) {
+        c = A.proj.findClip(id);
+        c->followTrack = trackId;
+        c->followDx = 0;
+        c->followDy = -(0.5 + c->size * 0.9 / std::max(1.0, sz));  // just above the object (in object sizes)
+        c->followRef = sz / A.proj.settings.height;
+    }
+    A.selId = id; A.rightTab = "text";
+    commit();
+    if (A.edit) { SetFocus(A.edit); SendMessageW(A.edit, EM_SETSEL, 0, -1); }
+}
+
 // ======================= center: player =======================
 static RECT previewRect() {
     RECT c = card(RCenter);
@@ -1352,7 +1473,76 @@ static void drawCenter() {
             A.g.pop();
         }
     }
-    if (!empty) addHit(RCenter, pr, hid("canvas"), [pr](const MouseEv& e) {
+    // tracked object box for the selected clip (tracked video or attached clip)
+    if (sc && !A.trkSelect) {
+        const ObjTrack* ot = sc->type == ClipType::Video ? trackOfClip(sc->id) : nullptr;
+        if (!ot && !sc->followTrack.empty()) ot = A.proj.findObjTrack(sc->followTrack);
+        if (!ot && !sc->camTrack.empty()) ot = A.proj.findObjTrack(sc->camTrack);
+        auto sn = getSnap();
+        double X, Y, sz;
+        if (ot && !ot->pts.empty() && sn && objectOnCanvas(sn->tl, *ot, A.playing ? clockNow() : A.playhead, X, Y, sz)) {
+            double k = (double)pw / A.proj.settings.width;
+            // box aspect from the track sample
+            const Layer* SL = nullptr;
+            for (auto& l : sn->tl.visual) if (l.clip->id == ot->clip) SL = &l;
+            double bw = sz, bh = sz;
+            if (SL) {
+                LayerState ss = Timeline::eval(*SL, std::clamp(A.playhead, SL->start, SL->end - 1e-6));
+                TrackPoint tp;
+                double dw, dh;
+                if (ot->sample(ss.srcTime, tp) && layerDisplaySize(*SL, ss.scale, dw, dh)) { bw = tp.w * dw; bh = tp.h * dh; }
+            }
+            RECT tb{pr.left + (LONG)((X - bw / 2) * k), pr.top + (LONG)((Y - bh / 2) * k), pr.left + (LONG)((X + bw / 2) * k), pr.top + (LONG)((Y + bh / 2) * k)};
+            A.g.push(pr);
+            HPEN pen = CreatePen(PS_DOT, 1, cref(C::kf));
+            HGDIOBJ op = SelectObject(A.g.dc, pen); HGDIOBJ ob = SelectObject(A.g.dc, GetStockObject(NULL_BRUSH));
+            Rectangle(A.g.dc, tb.left, tb.top, tb.right, tb.bottom);
+            SelectObject(A.g.dc, op); SelectObject(A.g.dc, ob); DeleteObject(pen);
+            std::wstring nm = W(ot->name.empty() ? ot->id : ot->name);
+            int nw2 = A.g.textW(nm, A.fTiny) + S(10);
+            A.g.round({tb.left, tb.top - S(18), tb.left + nw2, tb.top - S(2)}, (float)S(4), C::kf);
+            A.g.text({tb.left, tb.top - S(18), tb.left + nw2, tb.top - S(2)}, nm, A.fTiny, C::bg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            A.g.pop();
+        }
+    }
+    // selection mode: draw the user's rectangle
+    if (A.trkSelect) {
+        A.g.push(pr);
+        A.g.fill(pr, 0x000000, 0.25f);
+        A.g.round({pr.left + S(10), pr.top + S(10), pr.right - S(10), pr.top + S(40)}, (float)S(8), 0x000000, 0.7f);
+        A.g.text({pr.left + S(10), pr.top + S(10), pr.right - S(10), pr.top + S(40)}, L"Обведите объект рамкой  ·  Esc — отмена", A.fUIb, C::kf, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if (A.trkDragging) {
+            RECT rr{std::min(A.trkA.x, A.trkB.x), std::min(A.trkA.y, A.trkB.y), std::max(A.trkA.x, A.trkB.x), std::max(A.trkA.y, A.trkB.y)};
+            A.g.round(rr, 2, C::kf, 0.15f);
+            A.g.round(rr, 2, C::kf, 1, (float)S(2));
+        }
+        A.g.pop();
+        addHit(RCenter, pr, hid("trksel"), [pr](const MouseEv& e) {
+            if (e.type == EvDown) { A.trkDragging = true; A.trkA = {e.x, e.y}; A.trkB = A.trkA; invalidate(1 << RCenter); }
+            else if (e.type == EvDrag && A.trkDragging) {
+                A.trkB = {std::clamp(e.x, (int)pr.left, (int)pr.right), std::clamp(e.y, (int)pr.top, (int)pr.bottom)};
+                invalidate(1 << RCenter);
+            } else if (e.type == EvUp && A.trkDragging) {
+                A.trkDragging = false; A.trkSelect = false;
+                double k = (double)(pr.right - pr.left) / A.proj.settings.width;
+                double x0 = (std::min(A.trkA.x, A.trkB.x) - pr.left) / k, x1 = (std::max(A.trkA.x, A.trkB.x) - pr.left) / k;
+                double y0 = (std::min(A.trkA.y, A.trkB.y) - pr.top) / k, y1 = (std::max(A.trkA.y, A.trkB.y) - pr.top) / k;
+                if ((x1 - x0) * k < 6 || (y1 - y0) * k < 6) { toast(L"Рамка слишком маленькая — обведите объект целиком", true); invalidate(0xFF); return; }
+                auto sn = getSnap();
+                const Layer* L = nullptr;
+                for (auto& l : sn->tl.visual) if (l.clip->id == A.trkSelClip) L = &l;
+                if (!L) { invalidate(0xFF); return; }
+                LayerState s = Timeline::eval(*L, std::clamp(A.playhead, L->start, L->end - 1e-6));
+                double u0, v0, u1, v1, uc, vc;
+                canvasToSource(*L, s, x0, y0, u0, v0);
+                canvasToSource(*L, s, x1, y1, u1, v1);
+                canvasToSource(*L, s, (x0 + x1) / 2, (y0 + y1) / 2, uc, vc);
+                TrackAnchor an; an.t = s.srcTime; an.box = {uc, vc, std::fabs(u1 - u0), std::fabs(v1 - v0)};
+                startTracking(A.trkSelClip, A.trkAddTo, an);
+            }
+        }, LoadCursor(nullptr, IDC_CROSS), L"Обведите объект");
+    }
+    if (!empty && !A.trkSelect) addHit(RCenter, pr, hid("canvas"), [pr](const MouseEv& e) {
         double px = e.x - pr.left, py = e.y - pr.top;
         Clip* c = nullptr;
         if (e.type == EvDown) {
@@ -1381,17 +1571,31 @@ static void drawCenter() {
             double lt = localT(*c);
             A.drag.mode = 6; A.drag.id = c->id; A.drag.mx = e.x; A.drag.my = e.y;
             A.drag.ox = c->x.at(lt); A.drag.oy = c->y.at(lt);
+            if (!c->followTrack.empty()) {  // attached clip: drag edits the offset from the object
+                A.drag.ox = c->followDx; A.drag.oy = c->followDy; A.drag.odist = 0;
+                if (const ObjTrack* ot = A.proj.findObjTrack(c->followTrack)) {
+                    double X, Y, sz;
+                    if (objectOnCanvas(getSnap()->tl, *ot, A.playhead, X, Y, sz)) A.drag.odist = sz;
+                }
+            }
             invalidate(0xFF);
         } else if (e.type == EvDrag && (A.drag.mode == 6 || A.drag.mode == 7)) {
             c = A.proj.findClip(A.drag.id);
             if (!c) return;
             double lt = localT(*c);
             if (A.drag.mode == 6) {
+                if (!c->followTrack.empty()) {
+                    double k = (double)(pr.right - pr.left) / A.proj.settings.width;
+                    double sz = std::max(1.0, A.drag.odist);
+                    c->followDx = A.drag.ox + (e.x - A.drag.mx) / k / sz;
+                    c->followDy = A.drag.oy + (e.y - A.drag.my) / k / sz;
+                } else {
                 double nx = A.drag.ox + (double)(e.x - A.drag.mx) / (pr.right - pr.left);
                 double ny = A.drag.oy + (double)(e.y - A.drag.my) / (pr.bottom - pr.top);
                 if (std::fabs(nx - 0.5) < 0.012) nx = 0.5;
                 if (std::fabs(ny - 0.5) < 0.012) ny = 0.5;
                 animSet(c->x, lt, nx); animSet(c->y, lt, ny);
+                }
             } else {
                 auto& b = A.boxes[c->id];
                 double d = std::hypot(px - b.cx, py - b.cy);
@@ -1454,7 +1658,7 @@ static void syncEdit(const Clip* c, RECT r) {
 
 static std::vector<std::pair<std::string, std::wstring>> tabsFor(const Clip& c) {
     switch (c.type) {
-        case ClipType::Video: return {{"video", L"Видео"}, {"audio", L"Аудио"}, {"speed", L"Скорость"}, {"color", L"Цвет"}, {"anim", L"Анимация"}};
+        case ClipType::Video: return {{"video", L"Видео"}, {"track", L"Трекинг"}, {"audio", L"Аудио"}, {"speed", L"Скорость"}, {"color", L"Цвет"}, {"anim", L"Анимация"}};
         case ClipType::Image: return {{"video", L"Фото"}, {"color", L"Цвет"}, {"anim", L"Анимация"}};
         case ClipType::Audio: return {{"audio", L"Аудио"}, {"speed", L"Скорость"}};
         case ClipType::Text: return {{"text", L"Текст"}, {"video", L"Положение"}, {"anim", L"Анимация"}};
@@ -1485,8 +1689,15 @@ static void drawRight() {
         if (!found) A.rightTab = tabs[0].first;
         int tx = x;
         int pad = S(16); HFONT tf = A.fUI, tfb = A.fUIb;
-        { int sum = 0; for (auto& t : tabs) sum += A.g.textW(t.second, A.fUIb) + pad + S(2);
-          if (sum > w) { pad = S(8); tf = A.fSmall; tfb = A.fSmall; } }
+        {   // pick the largest font/padding where all tabs fit
+            struct Opt { HFONT f, fb; int pad; } opts[] = {{A.fUI, A.fUIb, S(16)}, {A.fSmall, A.fSmall, S(10)}, {A.fTiny, A.fTiny, S(6)}, {A.fMicro, A.fMicro, S(4)}};
+            for (auto& o : opts) {
+                int sum = 0;
+                for (auto& t : tabs) sum += A.g.textW(t.second, o.fb) + o.pad + S(2);
+                tf = o.f; tfb = o.fb; pad = o.pad;
+                if (sum <= w) break;
+            }
+        }
         for (auto& [key, lab] : tabs) {
             int tw = A.g.textW(lab, tfb) + pad;
             RECT tr{tx, y, tx + tw, y + S(30)};
@@ -1614,8 +1825,16 @@ static void drawRight() {
             }
             sectionTitle(x, y, w, L"Положение и размер");
             animSlider(L"Масштаб", &Clip::scale, 0.05, 4, 1, 1);
-            animSlider(L"Позиция X", &Clip::x, -0.5, 1.5, 6, 0.5);
-            animSlider(L"Позиция Y", &Clip::y, -0.5, 1.5, 6, 0.5);
+            if (cl->followTrack.empty()) {
+                animSlider(L"Позиция X", &Clip::x, -0.5, 1.5, 6, 0.5);
+                animSlider(L"Позиция Y", &Clip::y, -0.5, 1.5, 6, 0.5);
+            } else {
+                std::string fid = cl->id;
+                slider(R, {x, y, x + w, y + S(40)}, L"Смещение от объекта X", cl->followDx, -3, 3, 7, 0, [fid](double v, bool f) { if (Clip* c = A.proj.findClip(fid)) { c->followDx = v; if (f) commit(); else changed((1 << RCenter) | (1 << RRight)); } });
+                y += S(46);
+                slider(R, {x, y, x + w, y + S(40)}, L"Смещение от объекта Y", cl->followDy, -3, 3, 7, 0, [fid](double v, bool f) { if (Clip* c = A.proj.findClip(fid)) { c->followDy = v; if (f) commit(); else changed((1 << RCenter) | (1 << RRight)); } });
+                y += S(46);
+            }
             animSlider(L"Поворот", &Clip::rotation, -180, 180, 3, 0);
             animSlider(L"Непрозрачность", &Clip::opacity, 0, 1, 1, 1);
             if (cl->type == ClipType::Video || cl->type == ClipType::Image) {
@@ -1629,7 +1848,72 @@ static void drawRight() {
                 commit();
             }, "resetpos");
             y += S(42);
+            if (!A.proj.objTracks.empty() && !(cl->type == ClipType::Video && trackOfClip(cl->id))) {
+                sectionTitle(x, y, w, L"Привязка к объекту");
+                std::vector<std::pair<std::string, std::wstring>> opts = {{"", L"Нет"}};
+                for (auto& o : A.proj.objTracks) if (o.clip != cl->id) opts.push_back({o.id, W(o.name.empty() ? o.id : o.name)});
+                std::string cid = cl->id;
+                y += chips(R, x, y, w, opts, cl->followTrack, [cid](const std::string& v) { attachClip(cid, v); }, "follow") + S(10);
+                if (!cl->followTrack.empty()) {
+                    toggle(R, {x, y, x + w, y + S(30)}, L"Менять размер вместе с объектом", cl->followScale, [cid](bool v) { if (Clip* c = A.proj.findClip(cid)) { c->followScale = v; commit(); } });
+                    y += S(38);
+                    hint(x, y, w, L"Клип двигается вместе с объектом. Смещение задаётся выше (в размерах объекта) или перетаскиванием в плеере.", 18);
+                }
+            }
             hint(x, y, w, L"◆ — ключевой кадр: поставьте курсор, нажмите ◆ и измените значение, затем повторите в другом месте — получится анимация.", 48);
+        } else if (tab == "track") {
+            std::string cid = cl->id;
+            if (!trackerAvailable()) {
+                sectionTitle(x, y, w, L"Отслеживание объектов");
+                hint(x, y, w, L"Нейросетевой трекер (VitTrack) держит объект при быстрых движениях, поворотах камеры и перекрытиях — подходит для 3D-игр. Нужно один раз скачать (~80 МБ, после распаковки ~18 МБ).", 64);
+                button(R, {x, y, x + w, y + S(38)}, L"Установить трекер", I::add, 1, [] { startTrackerInstall(); }, "trkinst");
+                y += S(48);
+            } else {
+                const ObjTrack* ot = trackOfClip(cid);
+                if (!ot) {
+                    sectionTitle(x, y, w, L"Отслеживание объекта");
+                    hint(x, y, w, L"1. Поставьте курсор на кадр, где объект хорошо виден.\n2. Нажмите кнопку и обведите объект рамкой в плеере.\nДальше трекер проследит его по всему клипу (вперёд и назад).", 70);
+                    button(R, {x, y, x + w, y + S(40)}, L"Обвести объект", L"\uE7C9", 1, [cid] { beginTrackSelect(cid, ""); }, "trkstart");
+                    y += S(52);
+                } else {
+                    std::string tid = ot->id;
+                    int lost = 0; double cs = 0;
+                    for (auto& q : ot->pts) { if (q.conf <= 0) lost++; cs += q.conf; }
+                    sectionTitle(x, y, w, W(ot->name.empty() ? ot->id : ot->name));
+                    std::wstring st = std::to_wstring(ot->pts.size()) + L" кадров  ·  уверенность " + std::to_wstring((int)(100 * cs / std::max<size_t>(1, ot->pts.size()))) + L"%  ·  якорей: " + std::to_wstring(ot->anchors.size());
+                    hint(x, y, w, st + (lost ? L"\nНеуверенных кадров: " + std::to_wstring(lost) + L" — если рамка съехала, исправьте." : L""), lost ? 34 : 18);
+                    int bw = (w - S(8)) / 2;
+                    button(R, {x, y, x + bw, y + S(32)}, L"Исправить здесь", L"\uE7C9", 0, [cid, tid] { beginTrackSelect(cid, tid); }, "trkfix",
+                           L"Если рамка ушла с объекта: поставьте курсор на этот кадр и обведите объект заново — участок пересчитается");
+                    button(R, {x + bw + S(8), y, x + w, y + S(32)}, L"Удалить", I::del, 0, [tid] {
+                        auto& v = A.proj.objTracks;
+                        v.erase(std::remove_if(v.begin(), v.end(), [&](const ObjTrack& o) { return o.id == tid; }), v.end());
+                        for (auto& t : A.proj.tracks) for (auto& c : t.clips) { if (c.followTrack == tid) c.followTrack.clear(); if (c.camTrack == tid) c.camTrack.clear(); }
+                        commit();
+                    }, "trkdel");
+                    y += S(42);
+                    button(R, {x, y, x + w, y + S(30)}, L"Обвести другой объект", I::add, 0, [cid] { beginTrackSelect(cid, ""); }, "trknew");
+                    y += S(42);
+                    A.g.fill({x, y, x + w, y + 1}, C::border); y += S(8);
+                    sectionTitle(x, y, w, L"Камера следит за объектом");
+                    bool on = cl->camTrack == tid;
+                    toggle(R, {x, y, x + w, y + S(30)}, L"Держать объект в центре", on, [cid, tid](bool v) { if (Clip* c = A.proj.findClip(cid)) { c->camTrack = v ? tid : ""; commit(); } });
+                    y += S(38);
+                    if (on) {
+                        slider(R, {x, y, x + w, y + S(40)}, L"Приближение", cl->camZoom, 1, 4, 4, 2, [cid](double v, bool f) { if (Clip* c = A.proj.findClip(cid)) { c->camZoom = std::round(v * 20) / 20; if (f) commit(); else changed((1 << RCenter) | (1 << RRight)); } });
+                        y += S(46);
+                        slider(R, {x, y, x + w, y + S(40)}, L"Плавность камеры", cl->camSmooth, 0, 1, 1, 0.3, [cid](double v, bool f) { if (Clip* c = A.proj.findClip(cid)) { c->camSmooth = v; if (f) commit(); else changed((1 << RCenter) | (1 << RRight)); } });
+                        y += S(46);
+                        toggle(R, {x, y, x + w, y + S(30)}, L"Без чёрных полей", cl->camInside, [cid](bool v) { if (Clip* c = A.proj.findClip(cid)) { c->camInside = v; commit(); } });
+                        y += S(38);
+                    }
+                    A.g.fill({x, y, x + w, y + 1}, C::border); y += S(8);
+                    sectionTitle(x, y, w, L"Приклеить к объекту");
+                    button(R, {x, y, x + w, y + S(34)}, L"Приклеить текст", I::font, 1, [tid] { addTextOnObject(tid); }, "trktext", L"Текст будет двигаться вместе с объектом");
+                    y += S(44);
+                    hint(x, y, w, L"Любой другой клип (фото, стикер, видео): выделите его → вкладка «Положение» → «Привязка к объекту».", 34);
+                }
+            }
         } else if (tab == "audio") {
             sectionTitle(x, y, w, L"Громкость");
             Anim& va = cl->vol;
@@ -2243,6 +2527,23 @@ static void drawOverlay() {
     if (A.home) { drawHome(); }
     bool modal = A.exportPanel || A.exporting || A.exDone || A.subPanel;
     if (A.edit && modal && IsWindowVisible(A.edit)) { ShowWindow(A.edit, SW_HIDE); A.editClipId.clear(); }
+    if (A.trkRunning && !A.home) {
+        A.g.fill(A.rc[ROverlay], 0x000000, 0.55f);
+        addHit(ROverlay, A.rc[ROverlay], hid("trkbg"), [](const MouseEv&) {});
+        int cw = S(440), ch = S(170);
+        RECT r{(A.W - cw) / 2, (A.H - ch) / 2, (A.W + cw) / 2, (A.H + ch) / 2};
+        A.g.round(r, (float)S(16), C::panel2);
+        A.g.round(r, (float)S(16), C::border, 1, (float)S(1));
+        int x = r.left + S(24), w = cw - S(48), y = r.top + S(20);
+        std::string stage; { std::lock_guard<std::mutex> lk(A.trkMx); stage = A.trkStage; }
+        A.g.text({x, y, x + w, y + S(28)}, A.trkInstall ? L"Установка трекера" : L"Отслеживание объекта", A.fTitle, C::text); y += S(36);
+        A.g.text({x, y, x + w, y + S(20)}, W(stage.empty() ? "Подготовка…" : stage) + L"  " + std::to_wstring((int)(A.trkProg.load() * 100)) + L"%", A.fUI, C::text2); y += S(28);
+        RECT bar{x, y, x + w, y + S(10)};
+        A.g.round(bar, (float)S(5), C::panel4);
+        A.g.round({bar.left, bar.top, bar.left + std::max(S(10), (int)(w * A.trkProg.load())), bar.bottom}, (float)S(5), C::kf);
+        y += S(24);
+        button(ROverlay, {r.right - S(24) - S(110), y, r.right - S(24), y + S(32)}, L"Отмена", nullptr, 0, [] { A.trkCancel = true; }, "trkcancel");
+    }
     if (A.subPanel && !A.home) drawSubPanel();
     else if (modal && !A.home) {
         A.g.fill(A.rc[ROverlay], 0x000000, 0.6f);
@@ -2371,7 +2672,7 @@ static void paint(HDC hdc) {
     A.g.resize(A.W, A.H);
     layout();
     unsigned d = A.dirty;
-    if (A.exportPanel || A.exporting || A.exDone || A.subPanel) d = 0xFF;
+    if (A.exportPanel || A.exporting || A.exDone || A.subPanel || A.trkRunning) d = 0xFF;
     if (A.popup || A.tipShow || (A.drag.mode == 5 && A.drag.moved)) d |= 1u << ROverlay;  // floating layers stay on top
     if (A.home) {  // start screen covers the editor
         d = 1u << ROverlay;
@@ -2394,7 +2695,7 @@ static void paint(HDC hdc) {
 }
 
 static const Hit* hitAt(int x, int y) {
-    bool modal = A.home || A.popup || A.exportPanel || A.exporting || A.exDone || A.subPanel;
+    bool modal = A.home || A.popup || A.exportPanel || A.exporting || A.exDone || A.subPanel || A.trkRunning;
     auto& ov = A.hits[ROverlay];
     for (auto it = ov.rbegin(); it != ov.rend(); ++it) if (inRect(it->r, x, y)) return &*it;
     if (modal) return nullptr;
@@ -2415,6 +2716,8 @@ static void onKey(WPARAM vk) {
     double fr = 1.0 / A.proj.settings.fps;
     if (A.exportPanel && vk == VK_ESCAPE && !A.exporting) { A.exportPanel = false; A.exDone = false; invalidate(0xFF); return; }
     if (A.popup && vk == VK_ESCAPE) { A.popup = 0; invalidate(0xFF); return; }
+    if (A.trkSelect && vk == VK_ESCAPE) { A.trkSelect = false; A.trkDragging = false; invalidate(0xFF); return; }
+    if (A.trkRunning) { if (vk == VK_ESCAPE) A.trkCancel = true; return; }
     if (A.subPanel) { if (vk == VK_ESCAPE && !A.subRunning) { A.subPanel = false; A.subDone = false; invalidate(0xFF); } return; }
     if (A.home) {
         if (ctrl && vk == 'N') { A.home = false; newProject(); invalidate(0xFF); }
@@ -2540,6 +2843,24 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         case WM_APP + 3: if (!A.playing) invalidate(1 << RTimeline); return 0;
+        case WM_APP + 5:
+            if (w == 1) {
+                if (A.trkThread.joinable()) A.trkThread.join();
+                std::string err; { std::lock_guard<std::mutex> lk(A.trkMx); err = A.trkError; }
+                if (A.trkInstall) {
+                    A.trkInstall = false;
+                    toast(A.trkOk ? L"Трекер установлен. Теперь нажмите «Обвести объект»" : L"Установка не удалась: " + W(err), !A.trkOk);
+                } else if (A.trkOk && A.trkResult) {
+                    std::string path = A.proj.path, dir = A.proj.dir;
+                    A.proj = *A.trkResult; A.proj.path = path; A.proj.dir = dir;
+                    A.trkResult.reset();
+                    A.rightTab = "track";
+                    commit();
+                    toast(L"Объект отслежен. Включите «Камера следит» или «Приклеить текст»");
+                } else if (!err.empty()) toast(W(err), err != "Отменено");
+            }
+            invalidate(0xFF);
+            return 0;
         case WM_APP + 4:
             if (w == 1) {
                 if (A.subThread.joinable()) A.subThread.join();
@@ -2681,6 +3002,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (A.rthread.joinable()) A.rthread.join();
             A.subCancel = true;
             if (A.subThread.joinable()) A.subThread.join();
+            A.trkCancel = true;
+            if (A.trkThread.joinable()) A.trkThread.join();
             MC.stop();
             if (A.exThread.joinable()) A.exThread.join();
             PostQuitMessage(0);
