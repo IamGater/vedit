@@ -583,6 +583,43 @@ static inline float blendCh(int mode, float d, float s) {  // d,s in 0..1
     }
 }
 
+// colour grading of one unpremultiplied pixel (0..255); u,v = position in the layer (vignette)
+static inline void colorPixel(const Pipe& P, float& r, float& g, float& bb, float a, float b) {
+    const Lut3D* L3 = P.lut3.get();
+    if (!P.cm.identity) {
+        float r2 = P.cm.m[0][0] * r + P.cm.m[0][1] * g + P.cm.m[0][2] * bb + P.cm.off[0] * 255;
+        float g2 = P.cm.m[1][0] * r + P.cm.m[1][1] * g + P.cm.m[1][2] * bb + P.cm.off[1] * 255;
+        float b2 = P.cm.m[2][0] * r + P.cm.m[2][1] * g + P.cm.m[2][2] * bb + P.cm.off[2] * 255;
+        r = std::clamp(r2, 0.f, 255.f); g = std::clamp(g2, 0.f, 255.f); bb = std::clamp(b2, 0.f, 255.f);
+    }
+    if (P.has1d) {
+        auto L = [&](float v) { float k = std::clamp(v, 0.f, 255.f); int i = (int)k; float f = k - i; return P.lut1d[i] * (1 - f) + P.lut1d[std::min(i + 1, 255)] * f; };
+        r = L(r); g = L(g); bb = L(bb);
+    }
+    if (L3) {
+        int n = L3->n; float fr = r / 255 * (n - 1), fg = g / 255 * (n - 1), fb = bb / 255 * (n - 1);
+        int ir = std::min((int)fr, n - 2), ig = std::min((int)fg, n - 2), ib = std::min((int)fb, n - 2);
+        float tr = fr - ir, tg = fg - ig, tb = fb - ib;
+        float res[3] = {0, 0, 0};
+        for (int k = 0; k < 8; k++) {
+            int dr = k & 1, dg = (k >> 1) & 1, db = (k >> 2) & 1;
+            float w = (dr ? tr : 1 - tr) * (dg ? tg : 1 - tg) * (db ? tb : 1 - tb);
+            size_t idx = (((size_t)(ib + db) * n + (ig + dg)) * n + (ir + dr)) * 3;  // .cube: red fastest
+            res[0] += w * L3->rgb[idx]; res[1] += w * L3->rgb[idx + 1]; res[2] += w * L3->rgb[idx + 2];
+        }
+        float m = P.lutMix;
+        r = r * (1 - m) + std::clamp(res[0], 0.f, 1.f) * 255 * m;
+        g = g * (1 - m) + std::clamp(res[1], 0.f, 1.f) * 255 * m;
+        bb = bb * (1 - m) + std::clamp(res[2], 0.f, 1.f) * 255 * m;
+    }
+    if (P.vignette != 0) {
+        float rr = std::sqrt((a - 0.5f) * (a - 0.5f) + (b - 0.5f) * (b - 0.5f));
+        float v = smoothstep(0.25f, 0.75f, rr) * P.vignette;
+        if (v > 0) { r *= 1 - v; g *= 1 - v; bb *= 1 - v; }
+        else { r += (255 - r) * -v; g += (255 - g) * -v; bb += (255 - bb) * -v; }
+    }
+}
+
 static void blitRows(const Blit& B, Frame& out, int y0, int y1, int x0, int x1) {
     const Frame& S = *B.src;
     const Pipe& P = *B.P;
@@ -627,38 +664,7 @@ static void blitRows(const Blit& B, Frame& out, int y0, int y1, int x0, int x1) 
                     float lim = std::max(o1, o2);
                     if (*ch[P.keyCh] > lim) *ch[P.keyCh] -= (*ch[P.keyCh] - lim) * P.spill;
                 }
-                if (!P.cm.identity) {
-                    float r2 = P.cm.m[0][0] * r + P.cm.m[0][1] * g + P.cm.m[0][2] * bb + P.cm.off[0] * 255;
-                    float g2 = P.cm.m[1][0] * r + P.cm.m[1][1] * g + P.cm.m[1][2] * bb + P.cm.off[1] * 255;
-                    float b2 = P.cm.m[2][0] * r + P.cm.m[2][1] * g + P.cm.m[2][2] * bb + P.cm.off[2] * 255;
-                    r = std::clamp(r2, 0.f, 255.f); g = std::clamp(g2, 0.f, 255.f); bb = std::clamp(b2, 0.f, 255.f);
-                }
-                if (P.has1d) {
-                    auto L = [&](float v) { float k = std::clamp(v, 0.f, 255.f); int i = (int)k; float f = k - i; return P.lut1d[i] * (1 - f) + P.lut1d[std::min(i + 1, 255)] * f; };
-                    r = L(r); g = L(g); bb = L(bb);
-                }
-                if (L3) {
-                    int n = L3->n; float fr = r / 255 * (n - 1), fg = g / 255 * (n - 1), fb = bb / 255 * (n - 1);
-                    int ir = std::min((int)fr, n - 2), ig = std::min((int)fg, n - 2), ib = std::min((int)fb, n - 2);
-                    float tr = fr - ir, tg = fg - ig, tb = fb - ib;
-                    float res[3] = {0, 0, 0};
-                    for (int k = 0; k < 8; k++) {
-                        int dr = k & 1, dg = (k >> 1) & 1, db = (k >> 2) & 1;
-                        float w = (dr ? tr : 1 - tr) * (dg ? tg : 1 - tg) * (db ? tb : 1 - tb);
-                        size_t idx = (((size_t)(ib + db) * n + (ig + dg)) * n + (ir + dr)) * 3;  // .cube: red fastest
-                        res[0] += w * L3->rgb[idx]; res[1] += w * L3->rgb[idx + 1]; res[2] += w * L3->rgb[idx + 2];
-                    }
-                    float m = P.lutMix;
-                    r = r * (1 - m) + std::clamp(res[0], 0.f, 1.f) * 255 * m;
-                    g = g * (1 - m) + std::clamp(res[1], 0.f, 1.f) * 255 * m;
-                    bb = bb * (1 - m) + std::clamp(res[2], 0.f, 1.f) * 255 * m;
-                }
-                if (P.vignette != 0) {
-                    float rr = std::sqrt((a - 0.5f) * (a - 0.5f) + (b - 0.5f) * (b - 0.5f));
-                    float v = smoothstep(0.25f, 0.75f, rr) * P.vignette;
-                    if (v > 0) { r *= 1 - v; g *= 1 - v; bb *= 1 - v; }
-                    else { r += (255 - r) * -v; g += (255 - g) * -v; bb += (255 - bb) * -v; }
-                }
+                colorPixel(P, r, g, bb, a, b);
                 float k = sa / 255.f;  // re-premultiply
                 srr = r * k; sg = g * k; sb = bb * k;
             }
@@ -770,6 +776,27 @@ void Renderer::applyEffect(const Clip& c, double lt, double strength, Frame& out
     int W = out.w, H = out.h;
     float I = (float)std::clamp(c.fxIntensity * strength, 0.0, 2.0);
     if (I <= 0.001f) return;
+    if (c.effect == "filter") {  // filter / colour strip: grade everything below it, mixed by intensity
+        Pipe P = buildPipe(c, fxDir, true);
+        if (!P.any()) return;
+        float mixA = std::min(1.f, I);
+        pool.parallelFor(H, [&](int y) {
+            uint32_t* row = out.px.data() + (size_t)y * W;
+            for (int x = 0; x < W; x++) {
+                uint32_t p = row[x];
+                float al = (float)(p >> 24);
+                if (al < 0.5f) continue;
+                float inv = 255.f / al;
+                float r0 = ((p >> 16) & 255) * inv, g0 = ((p >> 8) & 255) * inv, b0 = (p & 255) * inv;
+                float r = r0, g = g0, bb = b0;
+                colorPixel(P, r, g, bb, (x + 0.5f) / W, (y + 0.5f) / H);
+                float k = al / 255.f;
+                r = (r0 + (r - r0) * mixA) * k; g = (g0 + (g - g0) * mixA) * k; bb = (b0 + (bb - b0) * mixA) * k;
+                row[x] = (p & 0xFF000000u) | ((uint32_t)std::clamp(r + 0.5f, 0.f, 255.f) << 16) | ((uint32_t)std::clamp(g + 0.5f, 0.f, 255.f) << 8) | (uint32_t)std::clamp(bb + 0.5f, 0.f, 255.f);
+            }
+        });
+        return;
+    }
     double t = lt * std::max(0.05, c.fxSpeed);
     const std::string& e = c.effect;
     fxTmp = out.px;  // copy of the current canvas
@@ -925,6 +952,7 @@ void Renderer::render(const Project& p, const Timeline& tl, double t, Frame& out
     const RGBA& bg = p.settings.background;
     uint32_t bgc = transparent ? 0u : ((uint32_t)bg.a << 24) | ((uint32_t)(bg.r * bg.a / 255) << 16) | ((uint32_t)(bg.g * bg.a / 255) << 8) | (uint32_t)(bg.b * bg.a / 255);
     std::fill(out.px.begin(), out.px.end(), bgc);
+    fxDir = p.dir;
     double W = p.settings.width, H = p.settings.height;
     double kx = outW / W, ky = outH / H;
     Frame solid; solid.w = solid.h = 2; solid.px.resize(4);

@@ -46,6 +46,7 @@ private:
     const Frame* sourceFrame(Source* src, const Clip& c, double srcTime);
     void applyEffect(const Clip& c, double lt, double strength, Frame& out);
     std::vector<uint32_t> fxTmp;
+    std::string fxDir;  // project folder (LUT paths of filter strips)
     std::map<std::string, std::unique_ptr<Source>> sources;
     struct TextEntry { std::string key; Frame f; double lastUse; };
     std::map<std::string, TextEntry> texts;  // per clip id

@@ -10,6 +10,8 @@
 #include <windowsx.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
+#include <shlwapi.h>
 #include <commdlg.h>
 #include <dwmapi.h>
 #include <commctrl.h>
@@ -93,12 +95,18 @@ struct Gfx {
             return std::clamp(v, 0.f, 1.f);
         };
         int irad = (int)std::ceil(rad) + 1;
+        int band = ring > 0 ? std::max(irad, (int)std::ceil(ring) + 2) : irad;  // outline: only this band is drawn
         for (int y = q.top; y < q.bottom; y++) {
             uint32_t* row = px + (size_t)y * w;
             float fy = y + 0.5f;
             bool cornerRow = y < r.top + irad || y >= r.bottom - irad;
+            bool bandRow = y < r.top + band || y >= r.bottom - band;
             for (int x = q.left; x < q.right; x++) {
                 bool edgeCol = x < r.left + irad || x >= r.right - irad;
+                if (ring > 0 && !bandRow && x >= r.left + band && x < r.right - band) {  // outline interior: nothing to draw
+                    x = std::min((int)q.right, (int)r.right - band) - 1;
+                    continue;
+                }
                 if (!ring && !cornerRow && !edgeCol) {  // interior span fast path
                     int xe = std::min((int)q.right, (int)r.right - irad);
                     if (a >= 0.999f) std::fill(row + x, row + xe, c);
@@ -217,6 +225,7 @@ struct App {
         std::string id; double t0 = 0, origStart = 0, origIn = 0, origDur = 0; int mx = 0, my = 0;
         int targetRow = -1; bool newTrack = false; double ghostStart = 0; bool moved = false;
         std::string mediaPath; double ox = 0, oy = 0, oscale = 1, odist = 1;
+        bool ctrl = false;
         Clip orig;  // clip at mouse-down (trims are computed from it)
     } drag;
     std::string editClipId;  // text clip currently bound to the edit box
@@ -273,7 +282,9 @@ static void requestRender() {
     A.rcv.notify_one();
 }
 // live change (during drags): refresh preview, no undo entry yet
-static void changed(unsigned mask = 0xFF) { publishSnapshot(); requestRender(); invalidate(mask); }
+static unsigned gProjGen = 0;                 // bumps on every project change (timeline cache key)
+static std::atomic<unsigned> gMediaGen{0};     // bumps when thumbnails / waveforms arrive
+static void changed(unsigned mask = 0xFF) { gProjGen++; publishSnapshot(); requestRender(); invalidate(mask); }
 static void saveNow() {
     if (A.proj.path.empty()) return;
     if (A.proj.save()) A.savedMTime = fileMTime(A.proj.path);
@@ -461,9 +472,16 @@ static void startPlayback() {
 }
 static void togglePlay() { if (A.playing) stopPlayback(); else startPlayback(); }
 static double frameSnap(double t) { double f = A.proj.settings.fps; return std::round(t * f) / f; }
+static RECT tlBody();
 static void seek(double t) {
     if (A.playing) stopPlayback();
     A.playhead = std::max(0.0, frameSnap(t));
+    if (A.drag.mode != 4 && A.drag.mode != 8 && A.pxPerSec > 0 && !IsRectEmpty(&A.rc[RTimeline])) {  // scrubbing scrolls via the edge timer
+        RECT b = tlBody();
+        double vis = (b.right - b.left) / A.pxPerSec, margin = S(30) / A.pxPerSec;
+        if (A.playhead < A.scrollT + margin * 0.5) A.scrollT = std::max(0.0, A.playhead - vis * 0.2);
+        else if (A.playhead > A.scrollT + vis - margin) A.scrollT = std::max(0.0, A.playhead - vis * 0.8);
+    }
     requestRender();
     invalidate((1 << RTimeline) | (1 << RCenter) | (1 << RRight));
 }
@@ -574,6 +592,7 @@ struct MediaCache {
                 }
                 std::lock_guard<std::mutex> lk(m);
                 waves[r.path] = std::move(peaks);
+                gMediaGen++;
                 pending.erase(r.path + "|wave");
             } else {
                 Frame out;
@@ -593,6 +612,7 @@ struct MediaCache {
                 std::string k = key(r.path, r.t, r.h);
                 pending.erase(k);
                 thumbs[k] = {std::move(out), ++tick};
+                gMediaGen++;
                 if (thumbs.size() > 260) {  // LRU trim: keep RAM to a few MB
                     std::vector<std::pair<uint64_t, std::string>> v;
                     for (auto& [kk, val] : thumbs) v.push_back({val.second, kk});
@@ -607,12 +627,27 @@ struct MediaCache {
     void stop() { { std::lock_guard<std::mutex> lk(m); quit = true; } cv.notify_all(); if (th.joinable()) th.join(); }
 } MC;
 
+static void drawWave(const Clip& cl, const std::string& path, RECT band, uint32_t wc, bool centred) {
+    if (cl.freeze) return;  // freeze frames are silent
+    const std::vector<float>* pk = MC.wave(path);
+    if (!pk || pk->empty()) return;
+    int mid = centred ? (band.top + band.bottom) / 2 : band.bottom - S(1), amp = centred ? (band.bottom - band.top) / 2 - S(2) : band.bottom - band.top - S(2);
+    double g = cl.mute ? 0 : std::min(1.0, cl.volume);
+    for (int x = std::max(band.left, A.g.clip.left); x < std::min(band.right, A.g.clip.right); x++) {
+        double t = cl.sourceAt((x - band.left) / A.pxPerSec);
+        size_t k = (size_t)(std::max(0.0, t) * 50);
+        if (k >= pk->size()) { if (cl.reverse) continue; break; }
+        int a = std::min(amp, std::max(1, (int)((*pk)[k] * amp * std::sqrt(g) * (centred ? 1.6 : 2.2))));
+        if (centred) A.g.fill({x, mid - a, x + 1, mid + a}, wc, 0.8f);
+        else A.g.fill({x, mid - a, x + 1, mid}, wc, 0.85f);
+    }
+}
 static void drawClipMedia(const Clip& cl, RECT cr, int rowH, bool off) {
-    if (A.playing) {}  // thumbnails are cached; drawing them is cheap
     std::string path = cl.src.empty() ? std::string() : A.proj.mediaPath(cl);
     if ((cl.type == ClipType::Video || cl.type == ClipType::Image) && rowH > S(40)) {
-        int th = rowH - S(4);
         MediaInfo mi = probeMedia(path);
+        int waveH = cl.type == ClipType::Video && mi.hasAudio ? S(16) : 0;  // sound strip under the frames (CapCut-style)
+        int th = rowH - S(4) - waveH;
         if (!mi.ok || mi.height <= 0) return;
         int tw = std::max(S(20), th * mi.width / mi.height);
         double secPerTile = tw / A.pxPerSec;
@@ -631,23 +666,15 @@ static void drawClipMedia(const Clip& cl, RECT cr, int rowH, bool off) {
             if (cl.type == ClipType::Image && x + tw >= cr.right) break;
         }
         A.g.fill({cr.left, cr.top, cr.right, cr.top + S(24)}, 0x000000, 0.45f);
+        if (waveH) {
+            RECT band{cr.left, cr.bottom - waveH, cr.right, cr.bottom};
+            A.g.fill(band, 0x0b2a30, 1);
+            drawWave(cl, path, band, cl.mute ? C::text3 : 0x4fd8e8, false);
+        }
         if (off) A.g.fill(cr, C::panel, 0.55f);
     } else if (cl.type == ClipType::Audio || (cl.type == ClipType::Video && rowH <= S(40))) {
-        if (cl.freeze) return;  // freeze frames are silent
-        const std::vector<float>* pk = MC.wave(path);
-        if (!pk || pk->empty()) return;
-        int mid = (cr.top + cr.bottom) / 2 + S(4), amp = (cr.bottom - cr.top) / 2 - S(6);
-        uint32_t wc = mix(cl.type == ClipType::Audio ? C::cAudio : C::cVideo, 0xffffff, 0.35f);
-        for (int x = std::max(cr.left, A.g.clip.left); x < std::min(cr.right, A.g.clip.right); x++) {
-            double local = (x - cr.left) / A.pxPerSec;
-            double t = cl.sourceAt(local);
-            size_t k = (size_t)(std::max(0.0, t) * 50);
-            if (k >= pk->size()) { if (cl.reverse) continue; break; }
-            double g = cl.mute ? 0 : std::min(1.0, cl.volume);
-            int a = std::max(1, (int)((*pk)[k] * amp * std::sqrt(g) * 1.6));
-            a = std::min(a, amp);
-            A.g.fill({x, mid - a, x + 1, mid + a}, wc, 0.8f);
-        }
+        RECT band{cr.left, cr.top + S(10), cr.right, cr.bottom - S(2)};
+        drawWave(cl, path, band, mix(cl.type == ClipType::Audio ? C::cAudio : C::cVideo, 0xffffff, 0.35f), true);
     }
 }
 
@@ -816,12 +843,18 @@ static int kfState(const Anim& a, double t) { return !a.animated() ? 0 : keyInde
 static std::wstring clipName(const Clip& c) {
     if (c.type == ClipType::Text) { std::wstring t = W(c.text); std::replace(t.begin(), t.end(), L'\n', L' '); return t.empty() ? L"Текст" : t; }
     if (c.type == ClipType::Color) return L"Цвет";
+    if (c.type == ClipType::Effect && c.effect == "filter") {
+        static const std::map<std::string, std::wstring> names{{"vivid", L"Ярко"}, {"warm", L"Тепло"}, {"cool", L"Холод"}, {"vintage", L"Винтаж"},
+                                                               {"sepia", L"Сепия"}, {"bw", L"Ч/Б"}, {"fade", L"Блёкло"}, {"dramatic", L"Драма"}};
+        auto it = names.find(c.filter);
+        return L"Фильтр: " + (c.filter.empty() ? std::wstring(L"цвет") : it != names.end() ? it->second : W(c.filter));
+    }
     if (c.type == ClipType::Effect) return L"Эффект: " + W(c.effect);
     if (c.type == ClipType::Shape) return L"Фигура: " + W(c.shape);
     return W(fileName(c.src));
 }
 static uint32_t clipColor(const Clip& c) {
-    switch (c.type) { case ClipType::Image: return C::cImage; case ClipType::Audio: return C::cAudio; case ClipType::Text: return C::cText; case ClipType::Color: return C::cColor; case ClipType::Effect: return 0x6d3fa0; case ClipType::Shape: return 0x2f6f9a; default: return C::cVideo; }
+    switch (c.type) { case ClipType::Image: return C::cImage; case ClipType::Audio: return C::cAudio; case ClipType::Text: return C::cText; case ClipType::Color: return C::cColor; case ClipType::Effect: return c.effect == "filter" ? 0x23766b : 0x6d3fa0; case ClipType::Shape: return 0x2f6f9a; default: return C::cVideo; }
 }
 static const wchar_t* clipIcon(ClipType t) {
     switch (t) { case ClipType::Image: return I::photo; case ClipType::Audio: return I::music; case ClipType::Text: return I::font; case ClipType::Color: return I::color; case ClipType::Effect: return L"\uE706"; case ClipType::Shape: return L"\uE734"; default: return I::video; }
@@ -886,6 +919,87 @@ static void addMediaAt(const std::string& path, const std::string& trackId, doub
     A.selId = id;
     commit();
 }
+static bool isMediaExt(const std::string& path) {
+    static const std::set<std::string> ex{"mp4", "mov", "mkv", "avi", "wmv", "m4v", "webm", "mts", "m2ts", "ts", "flv", "3gp", "mxf",
+                                          "mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "wma", "aiff", "aif",
+                                          "png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff", "heic"};
+    return ex.count(extLower(path)) > 0;
+}
+// folders -> the media files inside them (recursive, sorted by name); files pass through
+static std::vector<std::string> expandFolders(const std::vector<std::string>& in) {
+    std::vector<std::string> out;
+    std::function<void(const std::wstring&, int)> walk = [&](const std::wstring& dir, int depth) {
+        if (depth > 8) return;
+        std::vector<std::wstring> files, dirs;
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW((dir + L"/*").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) return;
+        do {
+            std::wstring n = fd.cFileName;
+            if (n == L"." || n == L".." || (fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN)) continue;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) dirs.push_back(n); else files.push_back(n);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+        std::sort(files.begin(), files.end(), [](const std::wstring& a, const std::wstring& b) { return StrCmpLogicalW(a.c_str(), b.c_str()) < 0; });
+        std::sort(dirs.begin(), dirs.end(), [](const std::wstring& a, const std::wstring& b) { return StrCmpLogicalW(a.c_str(), b.c_str()) < 0; });
+        for (auto& f : files) { std::string p8 = narrow(dir + L"/" + f); if (isMediaExt(p8)) out.push_back(absPath(p8)); }
+        for (auto& d : dirs) walk(dir + L"/" + d, depth + 1);
+    };
+    for (auto& f : in) {
+        DWORD a = GetFileAttributesW(widen(f).c_str());
+        if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) walk(widen(f), 0);
+        else out.push_back(f);
+    }
+    return out;
+}
+static void importFiles(const std::vector<std::string>& files) {
+    if (files.empty()) { toast(L"В папке нет видео, фото или звука", true); return; }
+    if (files.size() > 200) {  // a big folder tree by mistake: ask before adding (and converting) thousands of files
+        std::wstring q = L"Найдено файлов: " + std::to_wstring(files.size()) + L".\nДобавить их все в медиатеку?";
+        if (MessageBoxW(A.hwnd, q.c_str(), L"Импорт папки", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    }
+    withPlayable(files, [files] {
+        int bad = 0, audio = 0;
+        for (auto& f : files) {
+            MediaInfo mi = probeMedia(f);
+            if (!mi.ok) { bad++; continue; }
+            if (!mi.hasVideo) audio++;
+            A.proj.addToBin(f);
+        }
+        int ok = (int)files.size() - bad;
+        if (bad) toast(L"Добавлено: " + std::to_wstring(ok) + L", не удалось открыть: " + std::to_wstring(bad), true);
+        else toast(L"Добавлено в медиатеку: " + std::to_wstring(ok) + L". Перетащите на таймлайн или нажмите +");
+        A.leftTab = audio == ok && audio > 0 ? 1 : 0;
+        commit();
+        queueProxies(files);
+    });
+}
+// The folder picker is a COM dialog that needs an STA thread (the UI thread runs MTA for Media Foundation).
+static void importFolderDialog() {
+    std::wstring startDir = widen(A.proj.dir);
+    std::thread([startDir] {
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        IFileOpenDialog* d = nullptr;
+        std::string picked;
+        if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&d)))) {
+            DWORD o = 0; d->GetOptions(&o); d->SetOptions(o | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+            d->SetTitle(L"Папка с видео, фото и звуком");
+            IShellItem* start = nullptr;  // open next to the project, not in a random last-used place
+            if (!startDir.empty() && SUCCEEDED(SHCreateItemFromParsingName(startDir.c_str(), nullptr, IID_PPV_ARGS(&start)))) { d->SetFolder(start); start->Release(); }
+            if (SUCCEEDED(d->Show(A.hwnd))) {
+                IShellItem* it = nullptr;
+                if (SUCCEEDED(d->GetResult(&it))) {
+                    PWSTR pth = nullptr;
+                    if (SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &pth))) { picked = narrow(pth); CoTaskMemFree(pth); }
+                    it->Release();
+                }
+            }
+            d->Release();
+        }
+        CoUninitialize();
+        if (!picked.empty()) PostMessageW(A.hwnd, WM_APP + 8, 0, (LPARAM) new std::string(picked));
+    }).detach();
+}
 static void importDialog(bool audioOnly = false) {
     std::vector<wchar_t> buf(32768, 0);
     OPENFILENAMEW of{sizeof(of)};
@@ -900,20 +1014,7 @@ static void importDialog(bool audioOnly = false) {
     const wchar_t* p = buf.data() + dir.size() + 1;
     if (!*p) files.push_back(narrow(dir));
     else for (; *p; p += wcslen(p) + 1) files.push_back(narrow(dir + L"\\" + p));
-    withPlayable(files, [files] {
-        int bad = 0, audio = 0;
-        for (auto& f : files) {
-            MediaInfo mi = probeMedia(f);
-            if (!mi.ok) { bad++; continue; }
-            if (!mi.hasVideo) audio++;
-            A.proj.addToBin(f);
-        }
-        if (bad) toast(L"Не удалось открыть файлов: " + std::to_wstring(bad), true);
-        else toast(L"Добавлено в медиатеку. Перетащите на таймлайн или нажмите +");
-        A.leftTab = audio == (int)files.size() - bad && audio > 0 ? 1 : 0;
-        commit();
-        queueProxies(files);
-    });
+    importFiles(files);
 }
 static void openDialog() {
     wchar_t buf[MAX_PATH] = {0};
@@ -1067,10 +1168,20 @@ static void addTextPreset(int k, double start = -1) {
     commit();
     if (A.edit) { SetFocus(A.edit); SendMessageW(A.edit, EM_SETSEL, 0, -1); }
 }
+static Clip* cutNearPlayhead();
+static void addFilterStrip(const std::string& filter, double t);
 // apply a library effect (transition / filter / animation) to a clip
 static void applyEffect(const std::string& kind, const std::string& value, const std::string& clipId) {
     Clip* c = A.proj.findClip(clipId);
-    if (!c) { toast(L"Выделите клип на таймлайне или перетащите эффект прямо на клип", true); return; }
+    if (kind == "transition" && (!c || !prevAdjacent(*c)) && !value.empty()) {  // no usable selection: the cut nearest to the playhead
+        if (Clip* b = cutNearPlayhead()) c = b;
+    }
+    if (kind == "filter" && (!c || (c->type != ClipType::Video && c->type != ClipType::Image && !(c->type == ClipType::Effect && c->effect == "filter")))) {
+        addFilterStrip(value, A.playhead);
+        return;
+    }
+    if (kind == "filter" && c->type == ClipType::Effect) { c->filter = value; A.selId = c->id; commit(); return; }
+    if (!c) { toast(kind == "transition" ? L"Нужны два клипа встык на одной дорожке" : L"Выделите клип на таймлайне или перетащите эффект прямо на клип", true); return; }
     if (!isVisual(c->type)) { toast(L"Этот эффект применяется к видео, фото или тексту", true); return; }
     if (kind == "transition") {
         if (!value.empty() && !prevAdjacent(*c)) { toast(L"Переход ставится между двумя соседними клипами одной дорожки — выберите второй из них", true); return; }
@@ -1305,9 +1416,10 @@ static void drawLeft() {
 
     if (A.leftTab == 0 || A.leftTab == 1) {
         bool audioTab = A.leftTab == 1;
-        RECT ib{x, y, x + w, y + S(40)};
-        button(RLeft, ib, audioTab ? L"Импорт музыки и звуков" : L"Импорт видео и фото", I::add, 3, [audioTab] { importDialog(audioTab); }, audioTab ? "impa" : "impv",
-               L"Или просто перетащите файлы в окно из Проводника");
+        RECT ib{x, y, x + w - S(48), y + S(40)};
+        button(RLeft, ib, audioTab ? L"Импорт звука" : L"Импорт видео и фото", I::add, 3, [audioTab] { importDialog(audioTab); }, audioTab ? "impa" : "impv",
+               L"Можно выделить много файлов сразу (Ctrl+A в окне выбора) или перетащить файлы и папки в окно");
+        button(RLeft, {x + w - S(42), y, x + w, y + S(40)}, L"", I::folder, 3, [] { importFolderDialog(); }, "impdir", L"Импортировать всю папку (со вложенными папками)");
         y += S(52);
         std::vector<std::string> items = A.proj.media;
         for (auto& t : A.proj.tracks) for (auto& cl : t.clips) if (!cl.src.empty() && std::find(items.begin(), items.end(), cl.src) == items.end()) items.push_back(cl.src);
@@ -1421,7 +1533,7 @@ static void drawLeft() {
         }
         y += 2 * (chh + gap);
     } else if (A.leftTab == 3) {
-        hint(x, y, w, sc ? L"Щёлкните — переход встанет перед выделенным клипом. Или перетащите на нужный клип." : L"Выделите на таймлайне второй из двух соседних клипов или перетащите переход прямо на него.", 34);
+        hint(x, y, w, L"Перетащите переход на стык двух клипов — он встанет сам. Щелчок — на стык, ближайший к курсору.", 34);
         std::vector<std::pair<std::string, std::wstring>> tr = {{"", L"Нет"}, {"crossfade", L"Растворение"}, {"fade_black", L"Через чёрный"},
             {"slide_left", L"Сдвиг влево"}, {"slide_right", L"Сдвиг вправо"}, {"slide_up", L"Сдвиг вверх"}, {"slide_down", L"Сдвиг вниз"},
             {"wipe_right", L"Шторка →"}, {"wipe_left", L"Шторка ←"}, {"wipe_down", L"Шторка ↓"}, {"zoom", L"Зум"}};
@@ -1434,13 +1546,31 @@ static void drawLeft() {
         }
         y += (int)((tr.size() + cols - 1) / cols) * (chh + gap);
     } else if (A.leftTab == 4) {
-        hint(x, y, w, sc ? L"Щёлкните, чтобы применить к выделенному клипу. Тонкая настройка — справа, вкладка «Цвет»." : L"Выделите видео или фото на таймлайне либо перетащите фильтр прямо на клип.", 34);
+        hint(x, y, w, L"На клип — фильтр только для него. На пустое место таймлайна (или щелчок без выделения) — отдельная полоса-фильтр над видео, её можно растянуть.", 34);
         std::vector<std::pair<std::string, std::wstring>> fl = {{"", L"Оригинал"}, {"vivid", L"Ярко"}, {"warm", L"Тепло"}, {"cool", L"Холод"},
             {"vintage", L"Винтаж"}, {"sepia", L"Сепия"}, {"bw", L"Ч/Б"}, {"fade", L"Блёкло"}, {"dramatic", L"Драма"}};
         int cols = 3, gap = S(8), cw = (w - gap * (cols - 1)) / cols, ph = cw * 9 / 16, chh = ph + S(22);
-        // preview source: current player frame, downscaled
+        // preview source: the RAW frame of the selected (or visible) video/photo, so the clip's own filter
+        // isn't applied twice; falls back to the player frame
         Frame base;
-        if (A.shown.valid()) {
+        {
+            const Clip* src = sc && (sc->type == ClipType::Video || sc->type == ClipType::Image) ? sc : nullptr;
+            if (!src) for (auto& t : A.proj.tracks) if (!t.audio && !t.hidden) for (auto& x : t.clips)
+                if ((x.type == ClipType::Video || x.type == ClipType::Image) && A.playhead >= x.start && A.playhead < x.end()) src = &x;
+            if (src) {
+                double st = src->type == ClipType::Image ? 0 : std::round(src->sourceAt(std::clamp(A.playhead - src->start, 0.0, src->duration)) * 4) / 4;
+                if (const Frame* f = MC.thumb(A.proj.mediaPath(*src), st, ph * 2)) if (f->valid()) {
+                    base.w = cw; base.h = ph; base.px.resize((size_t)cw * ph);
+                    double k = std::max((double)cw / f->w, (double)ph / f->h);  // cover
+                    double ox = (f->w * k - cw) / 2, oy = (f->h * k - ph) / 2;
+                    for (int yy = 0; yy < ph; yy++) for (int xx = 0; xx < cw; xx++) {
+                        int sx = std::clamp((int)((xx + ox) / k), 0, f->w - 1), sy = std::clamp((int)((yy + oy) / k), 0, f->h - 1);
+                        base.px[(size_t)yy * cw + xx] = f->px[(size_t)sy * f->w + sx] | 0xFF000000u;
+                    }
+                }
+            }
+        }
+        if (!base.valid() && A.shown.valid()) {
             base.w = cw; base.h = ph; base.px.resize((size_t)cw * ph);
             for (int yy = 0; yy < ph; yy++) for (int xx = 0; xx < cw; xx++)
                 base.px[(size_t)yy * cw + xx] = A.shown.px[(size_t)(yy * A.shown.h / ph) * A.shown.w + xx * A.shown.w / cw] | 0xFF000000u;
@@ -2062,7 +2192,7 @@ static std::vector<std::pair<std::string, std::wstring>> tabsFor(const Clip& c) 
     switch (c.type) {
         case ClipType::Video: return {{"video", L"Видео"}, {"mask", L"Маска"}, {"color", L"Цвет"}, {"speed", L"Скорость"}, {"audio", L"Аудио"}, {"track", L"Трекинг"}, {"anim", L"Анимация"}};
         case ClipType::Image: return {{"video", L"Фото"}, {"mask", L"Маска"}, {"color", L"Цвет"}, {"anim", L"Анимация"}};
-        case ClipType::Effect: return {{"effect", L"Эффект"}};
+        case ClipType::Effect: if (c.effect == "filter") return {{"color", L"Фильтр"}, {"effect", L"Сила"}}; return {{"effect", L"Эффект"}};
         case ClipType::Shape: return {{"shape", L"Фигура"}, {"video", L"Положение"}, {"anim", L"Анимация"}};
         case ClipType::Audio: return {{"audio", L"Аудио"}, {"speed", L"Скорость"}};
         case ClipType::Text: return {{"text", L"Текст"}, {"video", L"Положение"}, {"anim", L"Анимация"}};
@@ -2434,6 +2564,11 @@ static void drawRight() {
             slider(R, {x, y, x + w, y + S(40)}, L"Высота", cl->shapeH, 20, 2000, 0, 300, [C2, liveOrCommit](double v, bool f) { if (Clip* c = C2()) { c->shapeH = std::round(v); liveOrCommit(f); } }); y += S(44);
             slider(R, {x, y, x + w, y + S(40)}, L"Обводка", cl->strokeWidth, 0, 30, 0, 0, [C2, liveOrCommit](double v, bool f) { if (Clip* c = C2()) { c->strokeWidth = std::round(v); liveOrCommit(f); } }); y += S(46);
             if (cl->strokeWidth > 0) y += swatches(R, x, y, w, cl->stroke, false, [C2](RGBA v) { if (Clip* c = C2()) { c->stroke = v; commit(); } }, "shstroke") + S(12);
+        } else if (tab == "effect" && cl->effect == "filter") {
+            sectionTitle(x, y, w, L"Полоса-фильтр");
+            slider(R, {x, y, x + w, y + S(40)}, L"Сила фильтра", cl->fxIntensity, 0, 1, 1, 1, [C2, liveOrCommit](double v, bool f) { if (Clip* c = C2()) { c->fxIntensity = v; liveOrCommit(f); } }); y += S(48);
+            hint(x, y, w, L"Фильтр действует на всё, что под полосой на таймлайне. Цвет и LUT — во вкладке «Фильтр».", 34);
+            fades();
         } else if (tab == "effect") {
             sectionTitle(x, y, w, L"Эффект");
             y += chips(R, x, y, w, {{"shake", L"Тряска"}, {"zoom_pulse", L"Зум-удар"}, {"glitch", L"Глитч"}, {"rgb_split", L"RGB-сдвиг"}, {"vhs", L"VHS"}, {"flash", L"Вспышка"}, {"blur", L"Размытие"}, {"pixelate", L"Пиксели"}, {"letterbox", L"Кинорамка"}, {"grain", L"Зерно"}, {"vignette", L"Виньетка"}, {"invert", L"Негатив"}, {"mirror", L"Зеркало"}}, cl->effect,
@@ -2589,7 +2724,7 @@ static std::vector<Row> tlRows() {
     auto rowH = [](const Track& t) {
         if (t.audio) return S(38);
         bool onlyText = !t.clips.empty() && std::all_of(t.clips.begin(), t.clips.end(), [](const Clip& c) { return c.type == ClipType::Text || c.type == ClipType::Color; });
-        return onlyText ? S(30) : S(54);
+        return onlyText ? S(30) : S(66);
     };
     for (int i = (int)A.proj.tracks.size() - 1; i >= 0; i--) if (!A.proj.tracks[i].audio) { int h = rowH(A.proj.tracks[i]); rows.push_back({i, y, h}); y += h + S(6); }
     for (int i = 0; i < (int)A.proj.tracks.size(); i++) if (A.proj.tracks[i].audio) { int h = rowH(A.proj.tracks[i]); rows.push_back({i, y, h}); y += h + S(6); }
@@ -2613,7 +2748,45 @@ static Clip* clipAt(int x, int y) {
     }
     return nullptr;
 }
-static bool dragTargetsClip() { return A.dragKind == "transition" || A.dragKind == "filter" || A.dragKind == "anim_in" || A.dragKind == "anim_out"; }  // effect/shape create clips
+static bool dragTargetsClip() { return A.dragKind == "filter" || A.dragKind == "anim_in" || A.dragKind == "anim_out"; }  // effect/shape create clips; transitions go to a cut
+// The cut (clip B starting where clip A ends on the same track) nearest to x on the row under y.
+static Clip* findCut(int mx, int my, int maxPx) {
+    Clip* best = nullptr; int bd = maxPx;
+    for (auto& r : tlRows()) {
+        if (my < r.y - S(6) || my >= r.y + r.h + S(6)) continue;
+        auto& cl = A.proj.tracks[r.track].clips;
+        for (size_t i = 1; i < cl.size(); i++) {
+            if (std::fabs(cl[i].start - cl[i - 1].end()) > 0.05 || !isVisual(cl[i].type) || cl[i].type == ClipType::Effect) continue;
+            int d = std::abs(mx - tToX(cl[i].start));
+            if (d < bd) { bd = d; best = &cl[i]; }
+        }
+    }
+    return best;
+}
+// Cut closest to the playhead (any visual track), for clicks on a transition card.
+static Clip* cutNearPlayhead() {
+    Clip* best = nullptr; double bd = 1e18;
+    for (auto& t : A.proj.tracks) {
+        if (t.audio) continue;
+        for (size_t i = 1; i < t.clips.size(); i++) {
+            if (std::fabs(t.clips[i].start - t.clips[i - 1].end()) > 0.05 || t.clips[i].type == ClipType::Effect) continue;
+            double d = std::fabs(t.clips[i].start - A.playhead);
+            if (d < bd) { bd = d; best = &t.clips[i]; }
+        }
+    }
+    return best;
+}
+static void addFilterStrip(const std::string& filter, double t) {
+    Json op = Json::object();
+    op["op"] = "effect"; op["effect"] = "filter"; op["filter"] = filter; op["start"] = std::max(0.0, t); op["duration"] = 3.0; op["intensity"] = 1.0;
+    Json ops = Json::array(); ops.push(op);
+    std::vector<std::string> log; std::string err;
+    if (!ops::apply(A.proj, ops, log, err)) { toast(W(err), true); return; }
+    A.selId = log.back().substr(log.back().rfind(' ') + 1); A.multi.clear();
+    A.rightTab = "color";
+    commit();
+    toast(L"Фильтр добавлен отдельной полосой — растяните её на нужный участок");
+}
 
 void dropMediaOnTimeline(const std::string& path, int mx, int my) {
     double t = std::max(0.0, frameSnap(snapT(xToT(mx), "")));
@@ -2647,12 +2820,24 @@ void dropOnTimeline(const std::string& kind, const std::string& value, int mx, i
         return;
     }
     if (kind == "text") { addTextPreset(atoi(value.c_str()) == 0 ? 1 : atoi(value.c_str()), std::max(0.0, frameSnap(snapT(xToT(mx), "")))); return; }
+    if (kind == "transition") {
+        Clip* b = findCut(mx, my, S(80));
+        if (!b) { toast(L"Отпустите переход на стыке двух клипов", true); return; }
+        applyEffect(kind, value, b->id);
+        return;
+    }
+    if (kind == "filter") {
+        Clip* c = clipAt(mx, my);
+        if (c && (c->type == ClipType::Video || c->type == ClipType::Image)) applyEffect(kind, value, c->id);
+        else addFilterStrip(value, frameSnap(snapT(xToT(mx), "")));
+        return;
+    }
     Clip* c = clipAt(mx, my);
     if (!c) { toast(L"Отпустите эффект прямо на клипе", true); return; }
     applyEffect(kind, value, c->id);
 }
 
-static void drawTimeline() {
+static void drawTimelineContent() {
     RECT full = A.rc[RTimeline];
     A.g.fill(full, C::bg);
     RECT c = card(RTimeline);
@@ -2739,6 +2924,10 @@ static void drawTimeline() {
     A.g.pop();
     auto rows = tlRows();
     bool dropFx = A.drag.mode == 5 && A.drag.moved && dragTargetsClip();
+    if (dropFx && A.dragKind == "filter") {  // over a video/photo: that clip; elsewhere: a new filter strip (insertion line)
+        Clip* hc = clipAt(A.mouse.x, A.mouse.y);
+        dropFx = hc && (hc->type == ClipType::Video || hc->type == ClipType::Image);
+    }
     std::string mainId;
     for (auto& t : A.proj.tracks) if (!t.audio) { mainId = t.id; break; }
     A.g.push({c.left, body.top, c.right, c.bottom});
@@ -2829,7 +3018,21 @@ static void drawTimeline() {
     }
     if (A.drag.mode == 1 && A.drag.moved && A.drag.newTrack && !rows.empty())
         A.g.fill({body.left, rows.front().y - S(4), body.right, rows.front().y - S(2)}, C::accent);
-    if (A.drag.mode == 5 && A.drag.moved && !dropFx && inRect(A.rc[RTimeline], A.mouse.x, A.mouse.y)) {
+    if (A.drag.mode == 5 && A.drag.moved && A.dragKind == "transition" && inRect(A.rc[RTimeline], A.mouse.x, A.mouse.y)) {
+        if (Clip* b = findCut(A.mouse.x, A.mouse.y, S(80))) {
+            int cx = tToX(b->start);
+            for (auto& r : rows) {
+                bool has = false;
+                for (auto& x : A.proj.tracks[r.track].clips) if (&x == b) has = true;
+                if (!has) continue;
+                A.g.push({body.left, body.top, body.right, body.bottom});
+                A.g.round({cx - S(3), r.y - S(2), cx + S(3), r.y + r.h + S(2)}, (float)S(3), C::accent);
+                A.g.round({cx - S(10), r.y + r.h / 2 - S(10), cx + S(10), r.y + r.h / 2 + S(10)}, (float)S(6), 0xffffff);
+                A.g.text({cx - S(10), r.y + r.h / 2 - S(10), cx + S(10), r.y + r.h / 2 + S(10)}, L"\u21C4", A.fIconS, C::bg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                A.g.pop();
+            }
+        }
+    } else if (A.drag.mode == 5 && A.drag.moved && !dropFx && inRect(A.rc[RTimeline], A.mouse.x, A.mouse.y)) {
         int px = tToX(snapT(xToT(A.mouse.x), ""));
         A.g.fill({px - 1, body.top, px + 1, c.bottom - S(6)}, C::accent);
     }
@@ -2852,19 +3055,19 @@ static void drawTimeline() {
             A.g.round({c.right - S(5), sy, c.right - S(2), sy + th}, (float)S(2), C::panel4);
         }
     }
-    double ph = A.playing ? clockNow() : A.playhead;
-    int px = tToX(ph);
-    if (px >= body.left - 1 && px <= body.right) {
-        A.g.push({body.left - S(8), ruler.top, body.right + S(8), c.bottom});
-        A.g.fill({px - S(1), ruler.top + S(4), px + S(1), c.bottom - S(6)}, 0xffffff);
-        A.g.round({px - S(6), ruler.top + S(2), px + S(6), ruler.top + S(14)}, (float)S(4), 0xffffff);
+    // marquee selection rectangle
+    if (A.drag.mode == 8 && A.drag.moved) {
+        RECT mr{std::min(A.drag.mx, (int)A.mouse.x), std::min(A.drag.my, (int)A.mouse.y), std::max(A.drag.mx, (int)A.mouse.x), std::max(A.drag.my, (int)A.mouse.y)};
+        A.g.push({body.left, body.top, body.right, body.bottom});
+        A.g.fill(mr, C::accent, 0.12f);
+        A.g.round(mr, 2, C::accent, 0.9f, 1.0f);
         A.g.pop();
     }
     RECT area{body.left, ruler.top, body.right, body.bottom};
     addHit(RTimeline, area, hid("tlbody"), [ruler](const MouseEv& e) {
         if (e.type == EvDown) {
             A.drag = {};
-            if (e.y < ruler.bottom) { A.drag.mode = 4; seek(xToT(e.x)); return; }
+            if (e.y < ruler.bottom) { A.drag.mode = 4; SetTimer(A.hwnd, 5, 30, nullptr); seek(xToT(e.x)); return; }
             for (auto& r : tlRows()) {
                 if (e.y < r.y || e.y >= r.y + r.h) continue;
                 for (auto& cl : A.proj.tracks[r.track].clips) {
@@ -2889,16 +3092,22 @@ static void drawTimeline() {
                     if (e.x <= x0 + edge && x1 - x0 > edge * 3) A.drag.mode = 2;
                     else if (e.x >= x1 - edge && x1 - x0 > edge * 3) A.drag.mode = 3;
                     else A.drag.mode = 1;
+                    SetTimer(A.hwnd, 5, 30, nullptr);  // auto-scroll while dragging past the edges
                     invalidate(0xFF);
                     return;
                 }
             }
-            A.selId.clear(); A.multi.clear();
-            A.drag.mode = 4;
-            seek(xToT(e.x));
-            invalidate(0xFF);
+            // empty area: rubber-band selection (a click without dragging = move the playhead + deselect)
+            A.drag.mode = 8; A.drag.mx = e.x; A.drag.my = e.y; A.drag.ctrl = e.ctrl;
+            SetTimer(A.hwnd, 5, 30, nullptr);
+            invalidate(1 << RTimeline);
         } else if (e.type == EvDrag) {
             if (A.drag.mode == 4) { seek(snapT(xToT(e.x), "")); return; }
+            if (A.drag.mode == 8) {
+                if (std::abs(e.x - A.drag.mx) + std::abs(e.y - A.drag.my) > S(5)) A.drag.moved = true;
+                if (A.drag.moved) invalidate(1 << RTimeline);
+                return;
+            }
             Clip* c = A.proj.findClip(A.drag.id);
             if (!c) return;
             double dt = (e.x - A.drag.mx) / A.pxPerSec;
@@ -2961,6 +3170,28 @@ static void drawTimeline() {
                 changed((1 << RTimeline) | (1 << RCenter) | (1 << RRight));
             }
         } else if (e.type == EvUp) {
+            KillTimer(A.hwnd, 5);
+            if (A.drag.mode == 8) {
+                if (!A.drag.moved) {
+                    if (!A.drag.ctrl) { A.selId.clear(); A.multi.clear(); }
+                    seek(xToT(e.x));
+                } else {
+                    RECT mr{std::min(A.drag.mx, e.x), std::min(A.drag.my, e.y), std::max(A.drag.mx, e.x), std::max(A.drag.my, e.y)};
+                    if (!A.drag.ctrl) { A.multi.clear(); A.selId.clear(); }
+                    for (auto& r : tlRows()) {
+                        if (r.y + r.h < mr.top || r.y > mr.bottom) continue;
+                        for (auto& cl : A.proj.tracks[r.track].clips) {
+                            int x0 = tToX(cl.start), x1 = tToX(cl.end());
+                            if (x1 < mr.left || x0 > mr.right) continue;
+                            A.multi.insert(cl.id); A.selId = cl.id;
+                            if (!cl.group.empty()) for (auto& t2 : A.proj.tracks) for (auto& x2 : t2.clips) if (x2.group == cl.group) A.multi.insert(x2.id);
+                        }
+                    }
+                }
+                A.drag = {};
+                invalidate(0xFF);
+                return;
+            }
             if (A.drag.mode == 1 && A.drag.moved) {
                 std::string err, tid;
                 Clip* c = A.proj.findClip(A.drag.id);
@@ -3009,6 +3240,53 @@ static void drawTimeline() {
             invalidate(0xFF);
         }
     }, LoadCursor(nullptr, IDC_ARROW));
+}
+
+// The timeline only changes on edits, scrolling, hover and drags; the playhead moves every frame.
+// Its pixels and hit list are cached and the playhead is drawn on top (scrub/playback ~1 ms instead of ~15).
+static struct { std::string key; std::vector<uint32_t> px; RECT r{}; std::vector<Hit> hits; } gTl;
+static std::string tlKey() {
+    std::string sel = A.selId;
+    for (auto& id : A.multi) sel += "," + id;
+    char b[400];
+    bool dragMouse = A.drag.mode == 5 || A.drag.mode == 8;
+    snprintf(b, sizeof b, "%u|%u|%.6f|%d|%.6f|%zu|%d|%d|%.5f|%d|%d|%d|%d|%d|%d|%d|%.3f|%d|%d",
+             gProjGen, gMediaGen.load(), A.scrollT, A.scrollY, A.pxPerSec, A.hoverId, A.drag.mode, (int)A.drag.moved, A.drag.ghostStart,
+             A.drag.targetRow, (int)A.drag.newTrack, (int)A.snapping, (int)A.undo.empty(), (int)A.redo.empty(),
+             dragMouse ? (int)A.mouse.x : 0, dragMouse ? (int)A.mouse.y : 0, A.s, A.W, A.H);
+    return std::string(b) + "|" + A.dragKind + "|" + sel;
+}
+static void drawPlayhead() {
+    RECT c = card(RTimeline);
+    RECT body = tlBody();
+    RECT ruler{body.left, body.top - S(26), body.right, body.top};
+    double ph = A.playing ? clockNow() : A.playhead;
+    int px = tToX(ph);
+    if (px >= body.left - 1 && px <= body.right) {
+        A.g.push({body.left - S(8), ruler.top, body.right + S(8), c.bottom});
+        A.g.fill({px - S(1), ruler.top + S(4), px + S(1), c.bottom - S(6)}, 0xffffff);
+        A.g.round({px - S(6), ruler.top + S(2), px + S(6), ruler.top + S(14)}, (float)S(4), 0xffffff);
+        A.g.pop();
+    }
+}
+static void drawTimeline() {
+    RECT R = A.rc[RTimeline];
+    int W = R.right - R.left, H = R.bottom - R.top;
+    std::string key = tlKey();
+    if (W > 0 && H > 0 && key == gTl.key && EqualRect(&gTl.r, &R) && gTl.px.size() == (size_t)W * H && R.right <= A.g.w && R.bottom <= A.g.h) {
+        GdiFlush();
+        for (int y = 0; y < H; y++) memcpy(A.g.px + (size_t)(R.top + y) * A.g.w + R.left, gTl.px.data() + (size_t)y * W, (size_t)W * 4);
+        A.hits[RTimeline] = gTl.hits;
+    } else {
+        drawTimelineContent();
+        GdiFlush();
+        if (W > 0 && H > 0 && R.right <= A.g.w && R.bottom <= A.g.h) {
+            gTl.px.resize((size_t)W * H);
+            for (int y = 0; y < H; y++) memcpy(gTl.px.data() + (size_t)y * W, A.g.px + (size_t)(R.top + y) * A.g.w + R.left, (size_t)W * 4);
+            gTl.hits = A.hits[RTimeline]; gTl.key = key; gTl.r = R;
+        }
+    }
+    drawPlayhead();
 }
 
 // ======================= home screen =======================
@@ -3423,6 +3701,7 @@ static void paint(HDC hdc) {
         for (int r = 0; r < ROverlay; r++) A.hits[r].clear();
     }
     A.g.reset();
+    double regMs[RCount] = {0};
     typedef void (*DrawFn)();
     DrawFn fns[RCount] = {drawTop, drawLeft, drawRight, drawCenter, drawTimeline, drawOverlay};
     for (int r = 0; r < RCount; r++) {
@@ -3431,12 +3710,21 @@ static void paint(HDC hdc) {
         if (r != ROverlay && IsRectEmpty(&A.rc[r])) continue;
         A.g.reset();
         if (r != ROverlay) A.g.push(A.rc[r]);
+        double pt0 = nowSec();
         fns[r]();
+        GdiFlush();
+        regMs[r] = (nowSec() - pt0) * 1000;
         A.g.reset();
     }
     A.dirty = 0;
     GdiFlush();
+    double bt0 = nowSec();
     BitBlt(hdc, 0, 0, A.W, A.H, A.g.dc, 0, 0, SRCCOPY);
+    static const bool dbg = getenv("VEDIT_DEBUG_PAINT") != nullptr;
+    if (dbg) {
+        static FILE* lf = _wfopen((widen(tempDir()) + L"\\vedit_paint.log").c_str(), L"w");
+        if (lf) { fprintf(lf, "%.3f mask=%02x top=%.1f left=%.1f right=%.1f center=%.1f tl=%.1f ov=%.1f blit=%.1f\n", nowSec(), d, regMs[0], regMs[1], regMs[2], regMs[3], regMs[4], regMs[5], (nowSec() - bt0) * 1000); fflush(lf); }
+    }
 }
 
 static const Hit* hitAt(int x, int y) {
@@ -3574,6 +3862,21 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case WM_TIMER:
             if (w == 1) checkExternalChange();
             if (w == 3 && nowSec() >= A.toast.until) { KillTimer(h, 3); A.toast.text.clear(); invalidate(1 << RCenter); }
+            if (w == 5) {
+                bool dragging = A.active && (A.drag.mode == 1 || A.drag.mode == 2 || A.drag.mode == 3 || A.drag.mode == 4 || A.drag.mode == 8);
+                if (!dragging) { KillTimer(h, 5); return 0; }
+                RECT b = tlBody();
+                int mx = A.mouse.x, edge = S(24);
+                double dx = mx > b.right - edge ? mx - (b.right - edge) : mx < b.left + edge ? mx - (b.left + edge) : 0;
+                if (dx != 0 && !(dx < 0 && A.scrollT <= 0)) {
+                    dx = std::clamp(dx, (double)-S(80), (double)S(80));
+                    A.scrollT = std::max(0.0, A.scrollT + dx * 0.6 / A.pxPerSec);
+                    auto fn = A.active;
+                    fn({EvDrag, A.mouse.x, A.mouse.y, GetKeyState(VK_CONTROL) < 0, GetKeyState(VK_SHIFT) < 0});
+                    invalidate(1 << RTimeline);
+                }
+                return 0;
+            }
             if (w == 4) { KillTimer(h, 4); if (!A.tipText.empty() && !A.active) { A.tipShow = true; A.tipPos = A.mouse; invalidate(1 << ROverlay); } }
             return 0;
         case WM_APP + 1: {
@@ -3600,11 +3903,18 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             invalidate((1 << RCenter) | (1 << RTimeline));
             return 0;
         }
-        case WM_APP + 3: if (!A.playing) invalidate(1 << RTimeline); return 0;
+        case WM_APP + 3: invalidate((A.playing ? 0 : 1 << RTimeline) | (1 << RLeft)); return 0;  // library cards show thumbnails too
         case WM_APP + 6:  // proxy progress / done
             if (w == 1) { requestRender(); }
             invalidate(1 << RTop);
             return 0;
+        case WM_APP + 8: {  // folder picked (from the STA dialog thread)
+            std::unique_ptr<std::string> path((std::string*)l);
+            if (A.home) { A.home = false; newProject(); }
+            importFiles(expandFolders({*path}));
+            invalidate(0xFF);
+            return 0;
+        }
         case WM_APP + 7: {  // project opened: convert undecodable media, queue proxies
             if (A.home || A.trkRunning) return 0;
             auto files = projectMedia();
@@ -3687,11 +3997,18 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
             SetCursor(cur);
             if (id != A.hoverId) {
+                auto regOf = [](size_t hidv) -> unsigned {
+                    if (!hidv) return 0;
+                    for (int r = 0; r < RCount; r++) for (auto& hh : A.hits[r]) if (hh.id == hidv) return 1u << r;
+                    return 0;
+                };
+                unsigned mask = regOf(A.hoverId) | regOf(id);
                 A.hoverId = id;
-                if (A.tipShow) A.tipShow = false;
+                if (A.tipShow) { A.tipShow = false; mask = 0xFF; }  // the tooltip covered other regions
                 A.tipText = ht ? ht->tip : L"";
                 if (!A.tipText.empty()) SetTimer(h, 4, 550, nullptr); else KillTimer(h, 4);
-                invalidate(0xFF);
+                if (A.popup || A.home || A.exportPanel || A.exDone || A.subPanel) mask = 0xFF;
+                invalidate(mask);
             } else if (A.tipShow && (std::abs(x - A.tipPos.x) > S(30) || std::abs(y - A.tipPos.y) > S(30))) { A.tipShow = false; invalidate(0xFF); }
             TRACKMOUSEEVENT tme{sizeof tme, TME_LEAVE, h, 0}; TrackMouseEvent(&tme);
             return 0;
@@ -3769,8 +4086,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             POINT p; DragQueryPoint(d, &p);
             UINT n = DragQueryFileW(d, 0xFFFFFFFF, nullptr, 0);
             std::vector<std::string> files;
-            for (UINT i = 0; i < n; i++) { wchar_t f[MAX_PATH]; DragQueryFileW(d, i, f, MAX_PATH); files.push_back(narrow(f)); }
+            for (UINT i = 0; i < n; i++) {
+                UINT len = DragQueryFileW(d, i, nullptr, 0);
+                std::wstring f(len + 1, 0);
+                DragQueryFileW(d, i, f.data(), len + 1); f.resize(len);
+                files.push_back(narrow(f));
+            }
             DragFinish(d);
+            if (!(files.size() == 1 && extLower(files[0]) == "json")) files = expandFolders(files);
+            if (files.empty()) { toast(L"Там нет видео, фото или звука", true); return 0; }
             if (files.size() == 1 && extLower(files[0]) == "json") { stopPlayback(); loadProject(files[0], false); A.home = false; invalidate(0xFF); return 0; }
             if (A.home) { A.home = false; newProject(); p = {-1, -1}; }
             bool onTl = inRect(A.rc[RTimeline], p.x, p.y);

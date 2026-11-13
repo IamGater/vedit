@@ -66,6 +66,8 @@ Tracks: "kind" video|audio, optional "muted", "hidden". Clips on one track must 
 ### effect clips ("type":"effect") — adjustment layer: processes everything on tracks BELOW it
  effect    shake | zoom_pulse | blur | rgb_split | glitch | vhs | flash | pixelate | letterbox | invert
            | grain | vignette | mirror        intensity 0.5 (0..1.5)   fx_speed 1
+           | filter = colour strip: "filter":"vivid" + any colour fields (brightness, temperature, curve, lut...)
+             graded onto everything below; intensity 1 = full. {"op":"effect","effect":"filter","filter":"warm","start":2,"duration":4,"intensity":1}
 ### shape clips ("type":"shape") — stickers/callouts
  shape     arrow | circle | ring | rect | star | heart | triangle | check | cross | line | bubble
  width 300  height 300 (canvas px)  fill "#ffd60a"  stroke "#000"  stroke_width 0   (+ x y scale rotation)
