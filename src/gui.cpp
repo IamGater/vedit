@@ -594,7 +594,7 @@ static void renderLoop() {
 
 // ======================= timeline thumbnails & waveforms (background worker) =======================
 struct MediaCache {
-    std::mutex m; std::condition_variable cv; std::thread th; bool quit = false;
+    std::mutex m; std::condition_variable cv; std::vector<std::thread> th; bool quit = false;
     struct Req { std::string path; double t; int h; bool wave; };
     std::deque<Req> q;
     std::set<std::string> pending;
@@ -688,8 +688,13 @@ struct MediaCache {
             PostMessageW(A.hwnd, WM_APP + 3, 0, 0);
         }
     }
-    void start() { th = std::thread([this] { run(); }); }
-    void stop() { { std::lock_guard<std::mutex> lk(m); quit = true; } cv.notify_all(); if (th.joinable()) th.join(); }
+    // several workers: a long project needs a decoder seek per clip; each worker keeps its own decoder and
+    // releases it as soon as the queue is empty, so the extra memory is only used while thumbnails load
+    void start() {
+        int n = (int)std::clamp(std::thread::hardware_concurrency() / 4u, 1u, 3u);
+        for (int i = 0; i < n; i++) th.emplace_back([this] { run(); });
+    }
+    void stop() { { std::lock_guard<std::mutex> lk(m); quit = true; } cv.notify_all(); for (auto& t : th) if (t.joinable()) t.join(); }
 } MC;
 
 static void drawWave(const Clip& cl, const std::string& path, RECT band, uint32_t wc, bool centred) {
