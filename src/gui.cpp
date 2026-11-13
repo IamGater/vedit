@@ -4,6 +4,7 @@
 #include "audio.hpp"
 #include "subtitles.hpp"
 #include "tracker.hpp"
+#include "stabilize.hpp"
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
@@ -153,7 +154,7 @@ struct App {
     HWND hwnd = nullptr, edit = nullptr;
     float s = 1;
     Gfx g;
-    HFONT fUI{}, fUIb{}, fSmall{}, fTiny{}, fMicro{}, fTitle{}, fHuge{}, fIcon{}, fIconS{}, fIconL{}, fIconXL{}, fMono{}, fEdit{};
+    HFONT fUI{}, fUIb{}, fSmall{}, fTiny{}, fMicro{}, fSym{}, fTitle{}, fHuge{}, fIcon{}, fIconS{}, fIconL{}, fIconXL{}, fMono{}, fEdit{};
     HBRUSH editBrush{};
     int W = 0, H = 0;
     RECT rc[RCount]{};
@@ -226,6 +227,12 @@ struct App {
     std::thread trkThread; std::atomic<bool> trkRunning{false}, trkCancel{false}; std::atomic<double> trkProg{0};
     std::mutex trkMx; std::string trkStage, trkError; bool trkOk = false, trkInstall = false;
     std::shared_ptr<Project> trkResult; std::string trkResultId;
+    std::wstring jobTitle = L"Отслеживание объекта";
+    // multi-selection, clipboard, eyedropper
+    std::set<std::string> multi;
+    std::vector<Clip> clipboard;
+    std::vector<std::string> clipboardTracks;
+    std::string eyedropClip;  // chroma-key colour picking mode
     int leftContentH = 0;
     bool editSync = false;
 } A;
@@ -704,13 +711,15 @@ static int kfState(const Anim& a, double t) { return !a.animated() ? 0 : keyInde
 static std::wstring clipName(const Clip& c) {
     if (c.type == ClipType::Text) { std::wstring t = W(c.text); std::replace(t.begin(), t.end(), L'\n', L' '); return t.empty() ? L"Текст" : t; }
     if (c.type == ClipType::Color) return L"Цвет";
+    if (c.type == ClipType::Effect) return L"Эффект: " + W(c.effect);
+    if (c.type == ClipType::Shape) return L"Фигура: " + W(c.shape);
     return W(fileName(c.src));
 }
 static uint32_t clipColor(const Clip& c) {
-    switch (c.type) { case ClipType::Image: return C::cImage; case ClipType::Audio: return C::cAudio; case ClipType::Text: return C::cText; case ClipType::Color: return C::cColor; default: return C::cVideo; }
+    switch (c.type) { case ClipType::Image: return C::cImage; case ClipType::Audio: return C::cAudio; case ClipType::Text: return C::cText; case ClipType::Color: return C::cColor; case ClipType::Effect: return 0x6d3fa0; case ClipType::Shape: return 0x2f6f9a; default: return C::cVideo; }
 }
 static const wchar_t* clipIcon(ClipType t) {
-    switch (t) { case ClipType::Image: return I::photo; case ClipType::Audio: return I::music; case ClipType::Text: return I::font; case ClipType::Color: return I::color; default: return I::video; }
+    switch (t) { case ClipType::Image: return I::photo; case ClipType::Audio: return I::music; case ClipType::Text: return I::font; case ClipType::Color: return I::color; case ClipType::Effect: return L"\uE706"; case ClipType::Shape: return L"\uE734"; default: return I::video; }
 }
 static const Clip* prevAdjacent(const Clip& c) {
     int ti; if (!A.proj.findClip(c.id, &ti)) return nullptr;
@@ -830,12 +839,80 @@ static void splitAtPlayhead() {
     A.selId = nid;
     commit();
 }
+static std::vector<std::string> selectedIds() {
+    std::vector<std::string> v(A.multi.begin(), A.multi.end());
+    if (!A.selId.empty() && !A.multi.count(A.selId)) v.push_back(A.selId);
+    return v;
+}
 static void deleteSelected(bool ripple) {
-    if (A.selId.empty()) { toast(L"Сначала выделите клип на таймлайне", true); return; }
+    auto ids = selectedIds();
+    if (ids.empty()) { toast(L"Сначала выделите клип на таймлайне", true); return; }
     std::string err;
-    ops::remove(A.proj, A.selId, ripple, err);
-    A.selId.clear();
+    for (auto& id : ids) ops::remove(A.proj, id, ripple && ids.size() == 1, err);
+    A.selId.clear(); A.multi.clear();
     commit();
+}
+static void copySelected() {
+    auto ids = selectedIds();
+    if (ids.empty()) { toast(L"Выделите клипы для копирования", true); return; }
+    A.clipboard.clear(); A.clipboardTracks.clear();
+    for (auto& id : ids) { int ti; if (Clip* c = A.proj.findClip(id, &ti)) { A.clipboard.push_back(*c); A.clipboardTracks.push_back(A.proj.tracks[ti].id); } }
+    toast(L"Скопировано клипов: " + std::to_wstring(A.clipboard.size()));
+}
+static void pasteClipboard() {
+    if (A.clipboard.empty()) return;
+    double minStart = 1e18;
+    for (auto& c : A.clipboard) minStart = std::min(minStart, c.start);
+    A.multi.clear();
+    std::map<std::string, std::string> groupMap;
+    for (size_t i = 0; i < A.clipboard.size(); i++) {
+        Clip c = A.clipboard[i];
+        c.id = A.proj.newClipId();
+        c.start = A.playhead + (c.start - minStart);
+        if (!c.group.empty()) { auto& g = groupMap[c.group]; if (g.empty()) { int n = 1; while (true) { g = "g" + std::to_string(n++); bool used = false; for (auto& t : A.proj.tracks) for (auto& x : t.clips) if (x.group == g) used = true; if (!used) break; } } c.group = g; }
+        Track* t = A.proj.findTrack(A.clipboardTracks[i]);
+        bool free = t != nullptr;
+        if (t) for (auto& x : t->clips) if (x.start < c.end() - 1e-4 && x.end() > c.start + 1e-4) free = false;
+        if (!free) {
+            bool audio = c.type == ClipType::Audio;
+            Track nt; nt.id = A.proj.newTrackId(audio); nt.audio = audio;
+            if (audio) A.proj.tracks.push_back(nt);
+            else { size_t pos = 0; for (size_t k = 0; k < A.proj.tracks.size(); k++) if (!A.proj.tracks[k].audio) pos = k + 1; A.proj.tracks.insert(A.proj.tracks.begin() + pos, nt); }
+            t = A.proj.findTrack(nt.id);
+        }
+        t->clips.push_back(c);
+        A.multi.insert(c.id); A.selId = c.id;
+    }
+    A.proj.sortClips();
+    commit();
+}
+static void groupSelected(bool make) {
+    auto ids = selectedIds();
+    if (make && ids.size() < 2) { toast(L"Выделите 2+ клипа (Ctrl+клик), чтобы сгруппировать", true); return; }
+    std::string g;
+    if (make) { int n = 1; while (true) { g = "g" + std::to_string(n++); bool used = false; for (auto& t : A.proj.tracks) for (auto& x : t.clips) if (x.group == g) used = true; if (!used) break; } }
+    for (auto& id : ids) if (Clip* c = A.proj.findClip(id)) c->group = g;
+    commit();
+    toast(make ? L"Клипы сгруппированы" : L"Группа разобрана");
+}
+static void toggleMarker() {
+    for (size_t i = 0; i < A.proj.markers.size(); i++) if (std::fabs(A.proj.markers[i].t - A.playhead) < 0.05) { A.proj.markers.erase(A.proj.markers.begin() + i); commit(); return; }
+    Marker m; m.t = A.playhead; m.label = std::to_string(A.proj.markers.size() + 1);
+    A.proj.markers.push_back(m);
+    std::sort(A.proj.markers.begin(), A.proj.markers.end(), [](const Marker& a, const Marker& b) { return a.t < b.t; });
+    commit();
+}
+static void freezeAtPlayhead() {
+    Clip* c = sel();
+    std::string id;
+    if (c && c->type == ClipType::Video && A.playhead >= c->start && A.playhead <= c->end()) id = c->id;
+    else for (auto& t : A.proj.tracks) { if (t.audio) continue; for (auto& x : t.clips) if (x.type == ClipType::Video && A.playhead >= x.start && A.playhead < x.end()) id = x.id; }
+    if (id.empty()) { toast(L"Поставьте курсор на видеоклип", true); return; }
+    std::string err, nid;
+    if (!ops::freezeFrame(A.proj, id, A.playhead, 2.0, &nid, err)) { toast(W(err), true); return; }
+    A.selId = nid; A.multi.clear();
+    commit();
+    toast(L"Стоп-кадр 2 с добавлен");
 }
 static void duplicateSelected() {
     Clip* c = sel();
@@ -986,7 +1063,7 @@ static void drawTop() {
 void dropOnTimeline(const std::string& kind, const std::string& value, int mx, int my);
 static void openSubPanel();
 static const struct { const wchar_t* icon; const wchar_t* label; } LTABS[] = {
-    {L"", L"Медиа"}, {L"", L"Аудио"}, {L"", L"Текст"}, {L"", L"Переходы"}, {L"", L"Фильтры"}, {L"", L"Анимация"}};
+    {L"", L"Медиа"}, {L"", L"Аудио"}, {L"", L"Текст"}, {L"", L"Переходы"}, {L"", L"Фильтры"}, {L"", L"Анимация"}, {L"\uE706", L"Эффекты"}, {L"\uE734", L"Фигуры"}};
 
 // library item: click / double-click / drag onto the timeline
 static void libItem(RECT r, const std::string& kind, const std::string& value, const std::wstring& label,
@@ -1075,16 +1152,17 @@ static void drawLeft() {
     RECT c = card(RLeft);
     A.g.round(c, (float)S(10), C::panel);
     // icon tabs (CapCut-style)
-    int n = 6, tw = (c.right - c.left - S(8)) / n, ty = c.top + S(6), th = S(50);
+    int n = 8, perRow = 4, tw = (c.right - c.left - S(8)) / perRow, ty = c.top + S(6), rowH = S(46), th = rowH * 2;
     for (int i = 0; i < n; i++) {
-        RECT tr{c.left + S(4) + i * tw, ty, c.left + S(4) + (i + 1) * tw, ty + th};
+        int rr = i / perRow, cc = i % perRow;
+        RECT tr{c.left + S(4) + cc * tw, ty + rr * rowH, c.left + S(4) + (cc + 1) * tw, ty + (rr + 1) * rowH};
         size_t id = hid("ltab" + std::to_string(i));
         bool act = A.leftTab == i;
         if (hovered(id) && !act) A.g.round(tr, (float)S(8), C::panel2);
         uint32_t fg = act ? C::accentHi : C::text2;
-        A.g.text({tr.left, tr.top + S(4), tr.right, tr.top + S(28)}, LTABS[i].icon, A.fIconL, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        A.g.text({tr.left, tr.top + S(2), tr.right, tr.top + S(26)}, LTABS[i].icon, A.fIconL, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         HFONT lf = A.g.textW(LTABS[i].label, A.fTiny) > tr.right - tr.left - S(2) ? A.fMicro : A.fTiny;
-        A.g.text({tr.left - S(4), tr.top + S(28), tr.right + S(4), tr.bottom - S(2)}, LTABS[i].label, lf, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP);
+        A.g.text({tr.left - S(4), tr.top + S(26), tr.right + S(4), tr.bottom - S(2)}, LTABS[i].label, lf, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP);
         int k = i;
         addHit(RLeft, tr, id, [k](const MouseEv& e) { if (e.type == EvDown) { A.leftTab = k; A.leftScroll = 0; invalidate(1 << RLeft); } });
     }
@@ -1247,6 +1325,45 @@ static void drawLeft() {
                        [pv](RECT rr) { if (pv.valid()) A.g.image(pv, rr.left, rr.top); }, L"");
         }
         y += (int)((fl.size() + cols - 1) / cols) * (chh + gap);
+    } else if (A.leftTab == 6) {
+        hint(x, y, w, L"Эффект — это клип на таймлайне: он действует на всё, что под ним. Щёлкните — добавится в позицию курсора, или перетащите.", 34);
+        std::vector<std::tuple<std::string, std::wstring, const wchar_t*>> fx = {
+            {"shake", L"Тряска", L"\u2248"}, {"zoom_pulse", L"Зум-удар", L"\u29BF"}, {"glitch", L"Глитч", L"\u2593"}, {"rgb_split", L"RGB-сдвиг", L"\u2261"},
+            {"vhs", L"VHS", L"\u25A4"}, {"flash", L"Вспышка", L"\u2600"}, {"blur", L"Размытие", L"\u25CC"}, {"pixelate", L"Пиксели", L"\u25A6"},
+            {"letterbox", L"Кинорамка", L"\u25AD"}, {"grain", L"Зерно", L"\u2234"}, {"vignette", L"Виньетка", L"\u25C9"}, {"invert", L"Негатив", L"\u25D1"},
+            {"mirror", L"Зеркало", L"\u25E7"}};
+        int cols = 3, gap = S(8), cw = (w - gap * (cols - 1)) / cols, chh = S(78);
+        for (size_t i = 0; i < fx.size(); i++) {
+            int col = (int)(i % cols), row = (int)(i / cols);
+            RECT r{x + col * (cw + gap), y + row * (chh + gap), x + col * (cw + gap) + cw, y + row * (chh + gap) + chh};
+            std::string key = std::get<0>(fx[i]);
+            size_t id = hid("lib" + std::string("effect") + key);
+            A.g.round(r, (float)S(10), hovered(id) ? C::panel3 : C::panel2);
+            if (hovered(id)) A.g.round(r, (float)S(10), 0x9a6ad0, 1, (float)S(1.5f));
+            A.g.text({r.left, r.top + S(6), r.right, r.top + S(50)}, std::get<2>(fx[i]), A.fSym, 0xc9a6ff, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            A.g.text({r.left, r.bottom - S(24), r.right, r.bottom - S(4)}, std::get<1>(fx[i]), A.fSmall, C::text2, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            libItem(r, "effect", key, std::get<1>(fx[i]), [key](const MouseEv&) { dropOnTimeline("effect", key, -1, -1); }, nullptr, L"");
+        }
+        y += (int)((fx.size() + cols - 1) / cols) * (chh + gap);
+    } else if (A.leftTab == 7) {
+        hint(x, y, w, L"Фигуры и стикеры: стрелки, рамки, выноски. Щёлкните или перетащите на таймлайн.", 20);
+        std::vector<std::tuple<std::string, std::wstring, const wchar_t*>> sh = {
+            {"arrow", L"Стрелка", L"\u279C"}, {"circle", L"Круг", L"\u25CF"}, {"ring", L"Кольцо", L"\u25EF"}, {"rect", L"Плашка", L"\u25AC"},
+            {"star", L"Звезда", L"\u2605"}, {"heart", L"Сердце", L"\u2665"}, {"triangle", L"Треугольник", L"\u25B2"}, {"check", L"Галочка", L"\u2714"},
+            {"cross", L"Крест", L"\u2716"}, {"line", L"Линия", L"\u2501"}, {"bubble", L"Выноска", L"\u25A2"}};
+        int cols = 4, gap = S(6), cw = (w - gap * (cols - 1)) / cols, chh = S(72);
+        for (size_t i = 0; i < sh.size(); i++) {
+            int col = (int)(i % cols), row = (int)(i / cols);
+            RECT r{x + col * (cw + gap), y + row * (chh + gap), x + col * (cw + gap) + cw, y + row * (chh + gap) + chh};
+            std::string key = std::get<0>(sh[i]);
+            size_t id = hid("lib" + std::string("shape") + key);
+            A.g.round(r, (float)S(10), hovered(id) ? C::panel3 : C::panel2);
+            if (hovered(id)) A.g.round(r, (float)S(10), C::accent, 1, (float)S(1.5f));
+            A.g.text({r.left, r.top + S(4), r.right, r.top + S(46)}, std::get<2>(sh[i]), A.fSym, 0xffd60a, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            A.g.text({r.left, r.bottom - S(22), r.right, r.bottom - S(4)}, std::get<1>(sh[i]), A.fTiny, C::text2, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            libItem(r, "shape", key, std::get<1>(sh[i]), [key](const MouseEv&) { dropOnTimeline("shape", key, -1, -1); }, nullptr, L"");
+        }
+        y += (int)((sh.size() + cols - 1) / cols) * (chh + gap);
     } else {
         hint(x, y, w, sc ? L"Щёлкните, чтобы применить к выделенному клипу." : L"Выделите клип или перетащите анимацию на него.", 20);
         bool isText = sc && sc->type == ClipType::Text;
@@ -1324,7 +1441,7 @@ static void startTracking(const std::string& clipId, const std::string& addTo, c
     o->anchors.push_back(an);
     std::sort(o->anchors.begin(), o->anchors.end(), [](const TrackAnchor& x, const TrackAnchor& y) { return x.t < y.t; });
     id = o->id;
-    A.trkInstall = false;
+    A.trkInstall = false; A.jobTitle = L"Отслеживание объекта";
     trkRun([work, id] {
         std::string err;
         A.trkOk = runProjectTrack(*work, id, trkProgress, err);
@@ -1542,7 +1659,23 @@ static void drawCenter() {
             }
         }, LoadCursor(nullptr, IDC_CROSS), L"Обведите объект");
     }
-    if (!empty && !A.trkSelect) addHit(RCenter, pr, hid("canvas"), [pr](const MouseEv& e) {
+    if (!A.eyedropClip.empty() && !A.trkSelect) {
+        addHit(RCenter, pr, hid("eyedrop"), [pr](const MouseEv& e) {
+            if (e.type != EvUp) return;
+            int px = e.x - pr.left, py = e.y - pr.top;
+            if (A.shown.valid() && px >= 0 && py >= 0 && px < A.shown.w && py < A.shown.h) {
+                uint32_t v = A.shown.px[(size_t)py * A.shown.w + px];
+                if (Clip* c = A.proj.findClip(A.eyedropClip)) {
+                    c->chroma = true;
+                    // sample the clip's own (un-keyed) colour: temporarily the composite is fine for a green screen
+                    c->chromaColor = {uint8_t(v >> 16), uint8_t(v >> 8), uint8_t(v), 255};
+                }
+            }
+            A.eyedropClip.clear();
+            commit();
+        }, LoadCursor(nullptr, IDC_CROSS), L"Щёлкните по цвету фона, который нужно убрать");
+    }
+    if (!empty && !A.trkSelect && A.eyedropClip.empty()) addHit(RCenter, pr, hid("canvas"), [pr](const MouseEv& e) {
         double px = e.x - pr.left, py = e.y - pr.top;
         Clip* c = nullptr;
         if (e.type == EvDown) {
@@ -1658,8 +1791,10 @@ static void syncEdit(const Clip* c, RECT r) {
 
 static std::vector<std::pair<std::string, std::wstring>> tabsFor(const Clip& c) {
     switch (c.type) {
-        case ClipType::Video: return {{"video", L"Видео"}, {"track", L"Трекинг"}, {"audio", L"Аудио"}, {"speed", L"Скорость"}, {"color", L"Цвет"}, {"anim", L"Анимация"}};
-        case ClipType::Image: return {{"video", L"Фото"}, {"color", L"Цвет"}, {"anim", L"Анимация"}};
+        case ClipType::Video: return {{"video", L"Видео"}, {"mask", L"Маска"}, {"color", L"Цвет"}, {"speed", L"Скорость"}, {"audio", L"Аудио"}, {"track", L"Трекинг"}, {"anim", L"Анимация"}};
+        case ClipType::Image: return {{"video", L"Фото"}, {"mask", L"Маска"}, {"color", L"Цвет"}, {"anim", L"Анимация"}};
+        case ClipType::Effect: return {{"effect", L"Эффект"}};
+        case ClipType::Shape: return {{"shape", L"Фигура"}, {"video", L"Положение"}, {"anim", L"Анимация"}};
         case ClipType::Audio: return {{"audio", L"Аудио"}, {"speed", L"Скорость"}};
         case ClipType::Text: return {{"text", L"Текст"}, {"video", L"Положение"}, {"anim", L"Анимация"}};
         default: return {{"video", L"Основное"}, {"anim", L"Анимация"}};
@@ -1690,7 +1825,7 @@ static void drawRight() {
         int tx = x;
         int pad = S(16); HFONT tf = A.fUI, tfb = A.fUIb;
         {   // pick the largest font/padding where all tabs fit
-            struct Opt { HFONT f, fb; int pad; } opts[] = {{A.fUI, A.fUIb, S(16)}, {A.fSmall, A.fSmall, S(10)}, {A.fTiny, A.fTiny, S(6)}, {A.fMicro, A.fMicro, S(4)}};
+            struct Opt { HFONT f, fb; int pad; } opts[] = {{A.fUI, A.fUIb, S(16)}, {A.fSmall, A.fSmall, S(10)}, {A.fTiny, A.fTiny, S(8)}};  // else wrap into rows
             for (auto& o : opts) {
                 int sum = 0;
                 for (auto& t : tabs) sum += A.g.textW(t.second, o.fb) + o.pad + S(2);
@@ -1700,6 +1835,7 @@ static void drawRight() {
         }
         for (auto& [key, lab] : tabs) {
             int tw = A.g.textW(lab, tfb) + pad;
+            if (tx + tw > x + w && tx > x) { tx = x; y += S(30); }
             RECT tr{tx, y, tx + tw, y + S(30)};
             size_t id = hid("rtab" + key);
             bool act = A.rightTab == key;
@@ -1842,6 +1978,67 @@ static void drawRight() {
                 y += chips(R, x, y, w, {{"contain", L"Вписать"}, {"cover", L"Заполнить"}, {"stretch", L"Растянуть"}}, cl->fit,
                            [C2](const std::string& v) { if (Clip* c = C2()) { c->fit = v; commit(); } }, "fit") + S(14);
             }
+            {   // easing of the keyframes under the playhead
+                bool keyHere = false; Ease cur = Ease::InOut;
+                for (const Anim* an : {&cl->x, &cl->y, &cl->scale, &cl->rotation, &cl->opacity}) { int k = keyIndex(*an, lt); if (k >= 0) { keyHere = true; cur = an->keys[k].e; } }
+                if (keyHere) {
+                    sectionTitle(x, y, w, L"Ключевой кадр: переход к следующему");
+                    std::string ce = easeName(cur);
+                    y += chips(R, x, y, w, {{"linear", L"Линейно"}, {"ease", L"Плавно"}, {"in", L"Разгон"}, {"out", L"Торможение"}, {"hold", L"Ступенька"}}, ce, [C2](const std::string& v) {
+                        Clip* c = C2(); if (!c) return;
+                        double lt2 = localT(*c);
+                        for (Anim* an : {&c->x, &c->y, &c->scale, &c->rotation, &c->opacity}) { int k = keyIndex(*an, lt2); if (k >= 0) an->keys[k].e = parseEase(v); }
+                        commit();
+                    }, "ease") + S(12);
+                }
+            }
+            if (cl->type == ClipType::Video || cl->type == ClipType::Image) {
+                sectionTitle(x, y, w, L"Поворот и отражение");
+                int b3 = (w - S(12)) / 3;
+                button(R, {x, y, x + b3, y + S(32)}, L"90°", L"\uE7AD", 0, [C2] { if (Clip* c = C2()) { double lt2 = localT(*c); animSet(c->rotation, lt2, std::fmod(c->rotation.at(lt2) + 90 + 180, 360) - 180); commit(); } }, "rot90", L"Повернуть на 90°");
+                button(R, {x + b3 + S(6), y, x + 2 * b3 + S(6), y + S(32)}, L"\u21C6", nullptr, cl->flipH ? 3 : 0, [C2] { if (Clip* c = C2()) { c->flipH = !c->flipH; commit(); } }, "fliph", L"Отразить по горизонтали");
+                button(R, {x + 2 * b3 + S(12), y, x + w, y + S(32)}, L"\u21C5", nullptr, cl->flipV ? 3 : 0, [C2] { if (Clip* c = C2()) { c->flipV = !c->flipV; commit(); } }, "flipv", L"Отразить по вертикали");
+                y += S(44);
+                sectionTitle(x, y, w, L"Кадрирование");
+                auto cropSlider = [&](const wchar_t* lab, double Clip::*f) {
+                    slider(R, {x, y, x + w, y + S(40)}, lab, cl->*f, 0, 0.45, 1, 0, [C2, f, liveOrCommit](double v, bool fin) { if (Clip* c = C2()) { c->*f = std::round(v * 200) / 200; liveOrCommit(fin); } });
+                    y += S(44);
+                };
+                cropSlider(L"Слева", &Clip::cropL); cropSlider(L"Справа", &Clip::cropR); cropSlider(L"Сверху", &Clip::cropT); cropSlider(L"Снизу", &Clip::cropB);
+                sectionTitle(x, y, w, L"Фон под клипом");
+                y += chips(R, x, y, w, {{"", L"Нет"}, {"blur", L"Размытие"}, {"color", L"Цвет"}}, cl->bgFill, [C2](const std::string& v) { if (Clip* c = C2()) { c->bgFill = v; commit(); } }, "bgfill") + S(10);
+                if (cl->bgFill == "blur") { slider(R, {x, y, x + w, y + S(40)}, L"Сила размытия", cl->bgBlur, 0, 1, 1, 0.6, [C2, liveOrCommit](double v, bool f) { if (Clip* c = C2()) { c->bgBlur = v; liveOrCommit(f); } }); y += S(48); }
+                if (cl->bgFill == "color") { y += swatches(R, x, y, w, cl->bgColor, false, [C2](RGBA v) { if (Clip* c = C2()) { c->bgColor = v; commit(); } }, "bgcol") + S(12); }
+                hint(x, y, w, L"«Размытие» — для вертикального видео из горизонтального: края заполняются размытой копией.", 34);
+            }
+            sectionTitle(x, y, w, L"Режим наложения");
+            y += chips(R, x, y, w, {{"normal", L"Обычный"}, {"screen", L"Экран"}, {"multiply", L"Умножение"}, {"overlay", L"Перекрытие"}, {"add", L"Добавление"}, {"lighten", L"Светлее"}, {"darken", L"Темнее"}, {"soft_light", L"Мягкий свет"}, {"difference", L"Разница"}},
+                       cl->blend.empty() ? "normal" : cl->blend, [C2](const std::string& v) { if (Clip* c = C2()) { c->blend = v; commit(); } }, "blend") + S(12);
+            if (cl->type == ClipType::Video) {
+                sectionTitle(x, y, w, L"Стабилизация");
+                if (cl->stabData.empty()) {
+                    std::string cid = cl->id;
+                    button(R, {x, y, x + w, y + S(34)}, L"Стабилизировать", L"\uE7C9", 1, [cid] {
+                        Clip* c0 = A.proj.findClip(cid); if (!c0) return;
+                        auto work = std::make_shared<Project>(A.proj);
+                        A.trkInstall = false; A.jobTitle = L"Стабилизация";
+                        trkRun([work, cid] {
+                            Clip* c = work->findClip(cid);
+                            std::vector<std::array<float, 3>> data; std::string err;
+                            double s0 = std::min(c->sourceAt(0), c->sourceAt(c->duration)), s1 = std::max(c->sourceAt(0), c->sourceAt(c->duration));
+                            A.trkOk = analyzeShake(work->mediaPath(*c), std::max(0.0, s0 - 0.5), s1 + 0.5, data, trkProgress, err);
+                            if (A.trkOk) { c = work->findClip(cid); c->stabData = data; c->stabStrength = 0.6; A.trkResult = work; A.trkResultId.clear(); }
+                            std::lock_guard<std::mutex> lk(A.trkMx); A.trkError = err == "cancelled" ? "Отменено" : err;
+                        });
+                    }, "stab", L"Убирает дрожание камеры (небольшое приближение скрывает края)");
+                    y += S(44);
+                } else {
+                    slider(R, {x, y, x + w, y + S(40)}, L"Сила стабилизации", cl->stabStrength, 0, 1, 1, 0.6, [C2, liveOrCommit](double v, bool f) { if (Clip* c = C2()) { c->stabStrength = v; liveOrCommit(f); } });
+                    y += S(46);
+                    button(R, {x, y, x + w, y + S(30)}, L"Убрать стабилизацию", I::close, 0, [C2] { if (Clip* c = C2()) { c->stabData.clear(); c->stabStrength = 0; commit(); } }, "stabdel");
+                    y += S(42);
+                }
+            }
             button(R, {x, y, x + w, y + S(32)}, L"Сбросить положение", L"", 0, [C2] {
                 Clip* c = C2(); if (!c) return;
                 c->x = Anim{0.5}; c->y = Anim{0.5}; c->scale = Anim{1}; c->rotation = Anim{0}; c->opacity = Anim{1};
@@ -1914,6 +2111,59 @@ static void drawRight() {
                     hint(x, y, w, L"Любой другой клип (фото, стикер, видео): выделите его → вкладка «Положение» → «Привязка к объекту».", 34);
                 }
             }
+        } else if (tab == "mask") {
+            sectionTitle(x, y, w, L"Маска");
+            y += chips(R, x, y, w, {{"", L"Нет"}, {"rect", L"Прямоугольник"}, {"circle", L"Круг"}, {"line", L"Линия"}, {"band", L"Полоса"}}, cl->maskType,
+                       [C2](const std::string& v) { if (Clip* c = C2()) { c->maskType = v; commit(); } }, "mask") + S(12);
+            if (!cl->maskType.empty()) {
+                auto ms = [&](const wchar_t* lab, double Clip::*f, double lo, double hi, int mode, double def) {
+                    slider(R, {x, y, x + w, y + S(40)}, lab, cl->*f, lo, hi, mode, def, [C2, f, liveOrCommit](double v, bool fin) { if (Clip* c = C2()) { c->*f = v; liveOrCommit(fin); } });
+                    y += S(44);
+                };
+                ms(L"Центр X", &Clip::maskX, 0, 1, 6, 0.5); ms(L"Центр Y", &Clip::maskY, 0, 1, 6, 0.5);
+                if (cl->maskType != "line") { ms(L"Ширина", &Clip::maskW, 0.02, 1.5, 1, 0.6); ms(L"Высота", &Clip::maskH, 0.02, 1.5, 1, 0.6); }
+                ms(L"Поворот", &Clip::maskRot, -180, 180, 3, 0);
+                ms(L"Растушёвка", &Clip::maskFeather, 0, 0.5, 1, 0.03);
+                if (cl->maskType == "rect") ms(L"Скругление", &Clip::maskRound, 0, 1, 1, 0);
+                toggle(R, {x, y, x + w, y + S(30)}, L"Инвертировать", cl->maskInvert, [C2](bool v) { if (Clip* c = C2()) { c->maskInvert = v; commit(); } });
+                y += S(40);
+            }
+            A.g.fill({x, y, x + w, y + 1}, C::border); y += S(8);
+            sectionTitle(x, y, w, L"Хромакей (зелёный фон)");
+            toggle(R, {x, y, x + w, y + S(30)}, L"Убрать фон по цвету", cl->chroma, [C2](bool v) { if (Clip* c = C2()) { c->chroma = v; commit(); } });
+            y += S(38);
+            if (cl->chroma) {
+                std::string cid = cl->id;
+                RECT sw{x, y, x + S(30), y + S(30)};
+                A.g.round(sw, (float)S(6), ((uint32_t)cl->chromaColor.r << 16) | ((uint32_t)cl->chromaColor.g << 8) | cl->chromaColor.b);
+                button(R, {x + S(40), y, x + w, y + S(30)}, A.eyedropClip == cid ? L"Щёлкните по фону в плеере…" : L"Пипетка: взять цвет из кадра", L"\uEF3C", A.eyedropClip == cid ? 3 : 0, [cid] { A.eyedropClip = A.eyedropClip == cid ? "" : cid; invalidate(0xFF); }, "eyedrop");
+                y += S(40);
+                std::vector<std::pair<std::string, std::wstring>> keys = {{"#00d000", L"Зелёный"}, {"#0047ff", L"Синий"}};
+                y += chips(R, x, y, w, keys, colorToHex(cl->chromaColor), [C2](const std::string& v) { if (Clip* c = C2()) { parseColor(v, c->chromaColor); commit(); } }, "keycol") + S(10);
+                auto ks = [&](const wchar_t* lab, double Clip::*f, double lo, double hi, double def) {
+                    slider(R, {x, y, x + w, y + S(40)}, lab, cl->*f, lo, hi, 1, def, [C2, f, liveOrCommit](double v, bool fin) { if (Clip* c = C2()) { c->*f = v; liveOrCommit(fin); } });
+                    y += S(44);
+                };
+                ks(L"Сила", &Clip::chromaSim, 0.01, 0.6, 0.25); ks(L"Мягкость края", &Clip::chromaSmooth, 0.005, 0.3, 0.08); ks(L"Убрать засветку", &Clip::chromaSpill, 0, 1, 0.6);
+            }
+        } else if (tab == "shape") {
+            sectionTitle(x, y, w, L"Фигура");
+            y += chips(R, x, y, w, {{"arrow", L"Стрелка"}, {"circle", L"Круг"}, {"ring", L"Кольцо"}, {"rect", L"Плашка"}, {"star", L"Звезда"}, {"heart", L"Сердце"}, {"triangle", L"Треугольник"}, {"check", L"Галочка"}, {"cross", L"Крест"}, {"line", L"Линия"}, {"bubble", L"Выноска"}}, cl->shape,
+                       [C2](const std::string& v) { if (Clip* c = C2()) { c->shape = v; commit(); } }, "shapek") + S(12);
+            A.g.text({x, y, x + w, y + S(18)}, L"Заливка", A.fSmall, C::text2); y += S(24);
+            y += swatches(R, x, y, w, cl->fill, false, [C2](RGBA v) { if (Clip* c = C2()) { c->fill = v; commit(); } }, "shfill") + S(12);
+            slider(R, {x, y, x + w, y + S(40)}, L"Ширина", cl->shapeW, 20, 2000, 0, 300, [C2, liveOrCommit](double v, bool f) { if (Clip* c = C2()) { c->shapeW = std::round(v); liveOrCommit(f); } }); y += S(44);
+            slider(R, {x, y, x + w, y + S(40)}, L"Высота", cl->shapeH, 20, 2000, 0, 300, [C2, liveOrCommit](double v, bool f) { if (Clip* c = C2()) { c->shapeH = std::round(v); liveOrCommit(f); } }); y += S(44);
+            slider(R, {x, y, x + w, y + S(40)}, L"Обводка", cl->strokeWidth, 0, 30, 0, 0, [C2, liveOrCommit](double v, bool f) { if (Clip* c = C2()) { c->strokeWidth = std::round(v); liveOrCommit(f); } }); y += S(46);
+            if (cl->strokeWidth > 0) y += swatches(R, x, y, w, cl->stroke, false, [C2](RGBA v) { if (Clip* c = C2()) { c->stroke = v; commit(); } }, "shstroke") + S(12);
+        } else if (tab == "effect") {
+            sectionTitle(x, y, w, L"Эффект");
+            y += chips(R, x, y, w, {{"shake", L"Тряска"}, {"zoom_pulse", L"Зум-удар"}, {"glitch", L"Глитч"}, {"rgb_split", L"RGB-сдвиг"}, {"vhs", L"VHS"}, {"flash", L"Вспышка"}, {"blur", L"Размытие"}, {"pixelate", L"Пиксели"}, {"letterbox", L"Кинорамка"}, {"grain", L"Зерно"}, {"vignette", L"Виньетка"}, {"invert", L"Негатив"}, {"mirror", L"Зеркало"}}, cl->effect,
+                       [C2](const std::string& v) { if (Clip* c = C2()) { c->effect = v; commit(); } }, "fxk") + S(12);
+            slider(R, {x, y, x + w, y + S(40)}, L"Сила", cl->fxIntensity, 0, 1.5, 1, 0.5, [C2, liveOrCommit](double v, bool f) { if (Clip* c = C2()) { c->fxIntensity = v; liveOrCommit(f); } }); y += S(44);
+            slider(R, {x, y, x + w, y + S(40)}, L"Скорость", cl->fxSpeed, 0.1, 4, 4, 1, [C2, liveOrCommit](double v, bool f) { if (Clip* c = C2()) { c->fxSpeed = v; liveOrCommit(f); } }); y += S(48);
+            hint(x, y, w, L"Эффект действует на все клипы под ним на таймлайне. Растяните или сдвиньте клип эффекта, чтобы выбрать время.", 34);
+            fades();
         } else if (tab == "audio") {
             sectionTitle(x, y, w, L"Громкость");
             Anim& va = cl->vol;
@@ -1924,6 +2174,15 @@ static void drawRight() {
             y += S(48);
             toggle(R, {x, y, x + w, y + S(30)}, L"Выключить звук", cl->mute, [C2](bool v) { if (Clip* c = C2()) { c->mute = v; commit(); } });
             y += S(40);
+            if (cl->type == ClipType::Video) {
+                std::string cid = cl->id;
+                button(R, {x, y, x + w, y + S(32)}, L"Отделить звук", I::music, 0, [cid] {
+                    std::string err, nid;
+                    if (!ops::detachAudio(A.proj, cid, &nid, err)) { toast(W(err), true); return; }
+                    A.selId = nid; commit(); toast(L"Звук вынесен на аудиодорожку");
+                }, "detach", L"Звук станет отдельным клипом на аудиодорожке — его можно двигать и резать отдельно");
+                y += S(42);
+            }
             sectionTitle(x, y, w, L"Плавность звука");
             fades();
         } else if (tab == "speed") {
@@ -1941,6 +2200,19 @@ static void drawRight() {
             slider(R, {x, y, x + w, y + S(40)}, L"Точное значение", cl->speed, 0.25, 4, 4, 1, [setSpeed, liveOrCommit](double v, bool f) { setSpeed(v); liveOrCommit(f); });
             y += S(48);
             hint(x, y, w, L"Длительность клипа меняется вместе со скоростью: " + W(fmtNum(cl->duration)) + L" с.", 34);
+            sectionTitle(x, y, w, L"Кривая скорости");
+            std::string curPreset = cl->speedCurve.animated() ? "custom" : "";
+            y += chips(R, x, y, w, {{"", L"Нет"}, {"montage", L"Монтаж"}, {"hero", L"Герой"}, {"bullet", L"Пуля"}, {"jump", L"Скачок"}, {"flash_in", L"Вспышка вход"}, {"flash_out", L"Вспышка выход"}}, curPreset,
+                       [C2](const std::string& v) { Clip* c = C2(); if (!c) return; std::string err; if (!ops::speedPreset(A.proj, c->id, v, err)) toast(W(err), true); else commit(); }, "spreset") + S(10);
+            if (cl->speedCurve.animated()) hint(x, y, w, L"Кривая задана ключевыми кадрами скорости (в JSON: keyframes.speed).", 18);
+            toggle(R, {x, y, x + w, y + S(30)}, L"Сохранять тон голоса", cl->keepPitch, [C2](bool v) { if (Clip* c = C2()) { c->keepPitch = v; commit(); } });
+            y += S(36);
+            toggle(R, {x, y, x + w, y + S(30)}, L"Обратное воспроизведение", cl->reverse, [C2](bool v) { if (Clip* c = C2()) { c->reverse = v; commit(); } });
+            y += S(40);
+            if (cl->type == ClipType::Video) {
+                button(R, {x, y, x + w, y + S(32)}, L"Стоп-кадр в позиции курсора", L"\uE9CA", 0, [] { freezeAtPlayhead(); }, "freeze", L"Вставит 2 секунды неподвижного кадра (F)");
+                y += S(42);
+            }
         } else if (tab == "color") {
             sectionTitle(x, y, w, L"Фильтр");
             y += chips(R, x, y, w, {{"", L"Нет"}, {"vivid", L"Ярко"}, {"warm", L"Тепло"}, {"cool", L"Холод"}, {"vintage", L"Винтаж"}, {"sepia", L"Сепия"}, {"bw", L"Ч/Б"}, {"fade", L"Блёкло"}, {"dramatic", L"Драма"}}, cl->filter,
@@ -1952,7 +2224,40 @@ static void drawRight() {
             y += S(46);
             slider(R, {x, y, x + w, y + S(40)}, L"Насыщенность", cl->saturation, 0, 2, 1, 1, [C2, liveOrCommit](double v, bool f) { if (Clip* c = C2()) { c->saturation = v; liveOrCommit(f); } });
             y += S(50);
-            button(R, {x, y, x + w, y + S(32)}, L"Сбросить цвет", L"", 0, [C2] { Clip* c = C2(); if (!c) return; c->filter.clear(); c->brightness = 0; c->contrast = 1; c->saturation = 1; commit(); }, "resetcol");
+            sectionTitle(x, y, w, L"Баланс и тон");
+            auto cs = [&](const wchar_t* lab, double Clip::*f, double lo, double hi, int mode, double def) {
+                slider(R, {x, y, x + w, y + S(40)}, lab, cl->*f, lo, hi, mode, def, [C2, f, liveOrCommit](double v, bool fin) { if (Clip* c = C2()) { c->*f = v; liveOrCommit(fin); } });
+                y += S(44);
+            };
+            cs(L"Температура", &Clip::temperature, -1, 1, 5, 0); cs(L"Оттенок", &Clip::tint, -1, 1, 5, 0); cs(L"Цветовой тон", &Clip::hue, -180, 180, 3, 0);
+            cs(L"Света", &Clip::highlights, -1, 1, 5, 0); cs(L"Тени", &Clip::shadows, -1, 1, 5, 0);
+            cs(L"Виньетка", &Clip::vignette, -1, 1, 5, 0); cs(L"Резкость", &Clip::sharpen, 0, 2, 1, 0);
+            sectionTitle(x, y, w, L"Кривая");
+            std::string curvePreset;
+            auto curveIs = [&](std::vector<std::pair<double, double>> v) { return cl->curve == v; };
+            std::vector<std::pair<double, double>> sCurve = {{0.25, 0.18}, {0.75, 0.82}}, soft = {{0.25, 0.3}, {0.75, 0.72}}, faded = {{0.0, 0.08}, {1.0, 0.92}}, lift = {{0.2, 0.3}};
+            curvePreset = cl->curve.empty() ? "" : curveIs(sCurve) ? "s" : curveIs(soft) ? "soft" : curveIs(faded) ? "faded" : curveIs(lift) ? "lift" : "custom";
+            y += chips(R, x, y, w, {{"", L"Нет"}, {"s", L"S-контраст"}, {"soft", L"Мягкая"}, {"faded", L"Выцветшая"}, {"lift", L"Светлые тени"}}, curvePreset, [C2, sCurve, soft, faded, lift](const std::string& v) {
+                Clip* c = C2(); if (!c) return;
+                c->curve = v == "s" ? sCurve : v == "soft" ? soft : v == "faded" ? faded : v == "lift" ? lift : std::vector<std::pair<double, double>>{};
+                commit();
+            }, "curve") + S(12);
+            sectionTitle(x, y, w, L"LUT (.cube)");
+            if (cl->lut.empty()) {
+                button(R, {x, y, x + w, y + S(32)}, L"Загрузить LUT…", I::open, 0, [C2] {
+                    wchar_t buf[MAX_PATH] = {0};
+                    OPENFILENAMEW of{sizeof(of)}; of.hwndOwner = A.hwnd; of.lpstrFilter = L"LUT (*.cube)\0*.cube\0"; of.lpstrFile = buf; of.nMaxFile = MAX_PATH; of.Flags = OFN_FILEMUSTEXIST;
+                    if (GetOpenFileNameW(&of)) { if (Clip* c = C2()) { c->lut = narrow(buf); c->lutMix = 1; commit(); } }
+                }, "lutload", L"Цветокоррекция из файла .cube (как в DaVinci / Premiere)");
+                y += S(42);
+            } else {
+                hint(x, y, w, W(fileName(cl->lut)), 18);
+                slider(R, {x, y, x + w, y + S(40)}, L"Сила LUT", cl->lutMix, 0, 1, 1, 1, [C2, liveOrCommit](double v, bool f) { if (Clip* c = C2()) { c->lutMix = v; liveOrCommit(f); } });
+                y += S(46);
+                button(R, {x, y, x + w, y + S(30)}, L"Убрать LUT", I::close, 0, [C2] { if (Clip* c = C2()) { c->lut.clear(); commit(); } }, "lutdel");
+                y += S(40);
+            }
+            button(R, {x, y, x + w, y + S(32)}, L"Сбросить цвет", L"", 0, [C2] { Clip* c = C2(); if (!c) return; c->filter.clear(); c->brightness = 0; c->contrast = 1; c->saturation = 1; c->temperature = c->tint = c->hue = c->highlights = c->shadows = c->vignette = c->sharpen = 0; c->curve.clear(); c->lut.clear(); commit(); }, "resetcol");
             y += S(42);
         } else if (tab == "anim") {
             sectionTitle(x, y, w, L"Переход перед клипом");
@@ -2018,6 +2323,7 @@ static double snapT(double t, const std::string& ignore, double* snapped = nullp
     double best = t, bd = S(8) / A.pxPerSec;
     auto tryT = [&](double c) { if (std::fabs(c - t) < bd) { bd = std::fabs(c - t); best = c; } };
     tryT(0); tryT(A.playhead);
+    for (auto& m : A.proj.markers) tryT(m.t);
     for (auto& tr : A.proj.tracks) for (auto& c : tr.clips) if (c.id != ignore) { tryT(c.start); tryT(c.end()); }
     if (snapped) *snapped = best != t ? best : -1;
     return best;
@@ -2029,7 +2335,7 @@ static Clip* clipAt(int x, int y) {
     }
     return nullptr;
 }
-static bool dragTargetsClip() { return A.dragKind == "transition" || A.dragKind == "filter" || A.dragKind == "anim_in" || A.dragKind == "anim_out"; }
+static bool dragTargetsClip() { return A.dragKind == "transition" || A.dragKind == "filter" || A.dragKind == "anim_in" || A.dragKind == "anim_out"; }  // effect/shape create clips
 
 void dropMediaOnTimeline(const std::string& path, int mx, int my) {
     double t = std::max(0.0, frameSnap(snapT(xToT(mx), "")));
@@ -2043,6 +2349,25 @@ void dropMediaOnTimeline(const std::string& path, int mx, int my) {
 }
 void dropOnTimeline(const std::string& kind, const std::string& value, int mx, int my) {
     if (kind == "media") { dropMediaOnTimeline(value, mx, my); return; }
+    if (kind == "effect" || kind == "shape") {
+        double t = mx < 0 ? A.playhead : std::max(0.0, frameSnap(snapT(xToT(mx), "")));
+        Json op = Json::object();
+        op["op"] = kind; op[kind] = value; op["start"] = t; op["duration"] = kind == "effect" ? 2.0 : 3.0;
+        if (kind == "shape") {
+            double base = std::min(A.proj.settings.width, A.proj.settings.height) * 0.25;
+            op["width"] = value == "arrow" || value == "line" ? base * 1.6 : value == "bubble" ? base * 1.5 : base;
+            op["height"] = value == "arrow" ? base * 0.9 : value == "line" ? base * 0.25 : value == "bubble" ? base : base;
+            if (value == "ring" || value == "rect") op["fill"] = value == "rect" ? "#000000b3" : "#ffd60a";
+        }
+        Json ops = Json::array(); ops.push(op);
+        std::vector<std::string> log; std::string err;
+        if (!ops::apply(A.proj, ops, log, err)) { toast(W(err), true); return; }
+        std::string id = log.back().substr(log.back().rfind(' ') + 1);
+        A.selId = id; A.multi.clear();
+        A.rightTab = kind;
+        commit();
+        return;
+    }
     if (kind == "text") { addTextPreset(atoi(value.c_str()) == 0 ? 1 : atoi(value.c_str()), std::max(0.0, frameSnap(snapT(xToT(mx), "")))); return; }
     Clip* c = clipAt(mx, my);
     if (!c) { toast(L"Отпустите эффект прямо на клипе", true); return; }
@@ -2067,6 +2392,8 @@ static void drawTimeline() {
     ib(I::cut, "split", L"Разрезать в позиции курсора (S)", [] { splitAtPlayhead(); });
     ib(I::del, "del", L"Удалить выделенный клип (Delete)", [] { deleteSelected(false); }, !A.selId.empty());
     ib(I::copy, "dup", L"Дублировать (Ctrl+D)", [] { duplicateSelected(); }, !A.selId.empty());
+    ib(L"\uE9CA", "frz", L"Стоп-кадр в позиции курсора (F)", [] { freezeAtPlayhead(); });
+    ib(L"\uE7C1", "mrk", L"Маркер в позиции курсора (M). Повторно — удалить", [] { toggleMarker(); });
     sep();
     {
         int bw = A.g.textW(L"Привязка", A.fUI) + S(22);
@@ -2119,6 +2446,19 @@ static void drawTimeline() {
         if (isMajor) A.g.text({px + S(4), ruler.top, px + S(80), ruler.bottom - S(6)}, W(major < 1 ? fmtTime(t) : fmtTime(t, false)), A.fSmall, C::text3);
     }
     A.g.pop();
+    A.g.push({body.left, ruler.top, body.right, ruler.bottom + S(2)});
+    for (auto& m : A.proj.markers) {
+        int mx = tToX(m.t);
+        if (mx < body.left - 10 || mx > body.right + 10) continue;
+        uint32_t mc = ((uint32_t)m.color.r << 16) | ((uint32_t)m.color.g << 8) | m.color.b;
+        POINT tri[3] = {{mx - S(6), ruler.top + S(2)}, {mx + S(6), ruler.top + S(2)}, {mx, ruler.top + S(12)}};
+        HBRUSH br = CreateSolidBrush(cref(mc)); HGDIOBJ ob = SelectObject(A.g.dc, br); HGDIOBJ op = SelectObject(A.g.dc, GetStockObject(NULL_PEN));
+        Polygon(A.g.dc, tri, 3);
+        SelectObject(A.g.dc, ob); SelectObject(A.g.dc, op); DeleteObject(br);
+        A.g.fill({mx, ruler.top + S(12), mx + 1, ruler.bottom}, mc, 0.8f);
+        if (!m.label.empty()) A.g.text({mx + S(7), ruler.top, mx + S(60), ruler.top + S(14)}, W(m.label), A.fMicro, mc);
+    }
+    A.g.pop();
     auto rows = tlRows();
     bool dropFx = A.drag.mode == 5 && A.drag.moved && dragTargetsClip();
     std::string mainId;
@@ -2149,7 +2489,7 @@ static void drawTimeline() {
             if (x1 < body.left - 10 || x0 > body.right + 10) { if (!dragging) continue; }
             RECT cr{x0 + 1, r.y, std::max(x0 + S(4), x1 - 1), r.y + r.h};
             uint32_t col = clipColor(cl);
-            bool isSel = cl.id == A.selId;
+            bool isSel = cl.id == A.selId || A.multi.count(cl.id);
             A.g.round(cr, (float)S(6), dragging ? mix(col, C::panel, 0.6f) : col);
             if (off) A.g.round(cr, (float)S(6), C::panel, 0.55f);
             if (cl.fadeIn > 0 || cl.fadeOut > 0) {
@@ -2252,6 +2592,17 @@ static void drawTimeline() {
                 for (auto& cl : A.proj.tracks[r.track].clips) {
                     int x0 = tToX(cl.start), x1 = tToX(cl.end());
                     if (e.x < x0 - S(4) || e.x > x1 + S(4)) continue;
+                    if (e.ctrl) {  // toggle multi-selection
+                        if (!A.selId.empty()) A.multi.insert(A.selId);
+                        if (A.multi.count(cl.id)) A.multi.erase(cl.id); else A.multi.insert(cl.id);
+                        A.selId = cl.id;
+                        invalidate(0xFF);
+                        return;
+                    }
+                    if (!A.multi.count(cl.id)) {
+                        A.multi.clear();
+                        if (!cl.group.empty()) for (auto& t2 : A.proj.tracks) for (auto& x2 : t2.clips) if (x2.group == cl.group) A.multi.insert(x2.id);
+                    }
                     A.selId = cl.id;
                     A.drag.id = cl.id; A.drag.mx = e.x; A.drag.my = e.y;
                     A.drag.origStart = cl.start; A.drag.origIn = cl.in; A.drag.origDur = cl.duration;
@@ -2264,7 +2615,7 @@ static void drawTimeline() {
                     return;
                 }
             }
-            A.selId.clear();
+            A.selId.clear(); A.multi.clear();
             A.drag.mode = 4;
             seek(xToT(e.x));
             invalidate(0xFF);
@@ -2317,8 +2668,19 @@ static void drawTimeline() {
                 Clip* c = A.proj.findClip(A.drag.id);
                 if (A.drag.newTrack && c) tid = A.proj.newTrackId(c->type == ClipType::Audio);
                 else tid = A.proj.tracks[A.drag.targetRow].id;
+                double dt = A.drag.ghostStart - A.drag.origStart;
                 if (c && !ops::move(A.proj, A.drag.id, A.drag.ghostStart, tid, err)) toast(L"Нельзя: клипы перекрываются", true);
-                else commit();
+                else {
+                    int blocked = 0;  // move the rest of the selection / group by the same offset (same tracks)
+                    for (auto& id2 : A.multi) {
+                        if (id2 == A.drag.id) continue;
+                        int ti2; Clip* o = A.proj.findClip(id2, &ti2);
+                        if (!o) continue;
+                        if (!ops::move(A.proj, id2, std::max(0.0, o->start + dt), A.proj.tracks[ti2].id, err)) blocked++;
+                    }
+                    if (blocked) toast(L"Часть клипов не сдвинулась: мешают соседние клипы", true);
+                    commit();
+                }
             } else if (A.drag.mode == 2 || A.drag.mode == 3) commit();
             A.drag = {};
             invalidate(0xFF);
@@ -2536,7 +2898,7 @@ static void drawOverlay() {
         A.g.round(r, (float)S(16), C::border, 1, (float)S(1));
         int x = r.left + S(24), w = cw - S(48), y = r.top + S(20);
         std::string stage; { std::lock_guard<std::mutex> lk(A.trkMx); stage = A.trkStage; }
-        A.g.text({x, y, x + w, y + S(28)}, A.trkInstall ? L"Установка трекера" : L"Отслеживание объекта", A.fTitle, C::text); y += S(36);
+        A.g.text({x, y, x + w, y + S(28)}, A.trkInstall ? L"Установка трекера" : A.jobTitle, A.fTitle, C::text); y += S(36);
         A.g.text({x, y, x + w, y + S(20)}, W(stage.empty() ? "Подготовка…" : stage) + L"  " + std::to_wstring((int)(A.trkProg.load() * 100)) + L"%", A.fUI, C::text2); y += S(28);
         RECT bar{x, y, x + w, y + S(10)};
         A.g.round(bar, (float)S(5), C::panel4);
@@ -2642,7 +3004,7 @@ static void makeFonts() {
     auto mk = [](int px, int weight, const wchar_t* face) {
         return CreateFontW(-S((float)px), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, face);
     };
-    for (HFONT f : {A.fUI, A.fUIb, A.fSmall, A.fTiny, A.fMicro, A.fTitle, A.fHuge, A.fIcon, A.fIconS, A.fIconL, A.fIconXL, A.fMono, A.fEdit}) if (f) DeleteObject(f);
+    for (HFONT f : {A.fUI, A.fUIb, A.fSmall, A.fTiny, A.fMicro, A.fSym, A.fTitle, A.fHuge, A.fIcon, A.fIconS, A.fIconL, A.fIconXL, A.fMono, A.fEdit}) if (f) DeleteObject(f);
     // icon font: Segoe Fluent Icons (Win11) or Segoe MDL2 Assets (Win10)
     static std::wstring iconFace;
     if (iconFace.empty()) {
@@ -2664,6 +3026,7 @@ static void makeFonts() {
     A.fIconS = mk(12, FW_NORMAL, iconFace.c_str());
     A.fIconL = mk(20, FW_NORMAL, iconFace.c_str());
     A.fMono = mk(14, FW_SEMIBOLD, L"Consolas");
+    A.fSym = mk(26, FW_NORMAL, L"Segoe UI Symbol");
     A.fEdit = mk(14, FW_NORMAL, L"Segoe UI");
     if (A.edit) SendMessageW(A.edit, WM_SETFONT, (WPARAM)A.fEdit, TRUE);
 }
@@ -2732,6 +3095,12 @@ static void onKey(WPARAM vk) {
         case 'Z': if (ctrl) { if (shift) doRedo(); else doUndo(); } break;
         case 'Y': if (ctrl) doRedo(); break;
         case 'D': if (ctrl) duplicateSelected(); break;
+        case 'C': if (ctrl) copySelected(); break;
+        case 'V': if (ctrl) pasteClipboard(); break;
+        case 'G': if (ctrl) groupSelected(!shift); break;
+        case 'M': if (!ctrl) toggleMarker(); break;
+        case 'F': if (!ctrl) freezeAtPlayhead(); break;
+        case 'A': if (ctrl) { A.multi.clear(); for (auto& t : A.proj.tracks) for (auto& x : t.clips) A.multi.insert(x.id); invalidate(0xFF); } break;
         case 'I': if (ctrl) importDialog(); break;
         case 'O': if (ctrl) openDialog(); break;
         case 'N': if (ctrl) { stopPlayback(); newProject(); } break;
@@ -2854,9 +3223,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     std::string path = A.proj.path, dir = A.proj.dir;
                     A.proj = *A.trkResult; A.proj.path = path; A.proj.dir = dir;
                     A.trkResult.reset();
-                    A.rightTab = "track";
+                    bool wasTrack = !A.trkResultId.empty();
+                    if (wasTrack) A.rightTab = "track";
                     commit();
-                    toast(L"Объект отслежен. Включите «Камера следит» или «Приклеить текст»");
+                    toast(wasTrack ? L"Объект отслежен. Включите «Камера следит» или «Приклеить текст»" : L"Готово");
                 } else if (!err.empty()) toast(W(err), err != "Отменено");
             }
             invalidate(0xFF);
