@@ -231,3 +231,52 @@ double nowSec() {
 }
 
 }  // namespace ve
+
+namespace ve {
+int runStreaming(const std::string& cmdline, const std::function<bool(const std::string&)>& onLine) {
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE rd, wr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return -1;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si{sizeof(si)};
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = wr; si.hStdError = wr;
+    si.hStdInput = nullptr;
+    PROCESS_INFORMATION pi{};
+    std::wstring cmd = widen(cmdline);
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(rd); CloseHandle(wr); return -1;
+    }
+    CloseHandle(wr);
+    std::string line; char buf[4096]; DWORD n;
+    bool killed = false;
+    while (ReadFile(rd, buf, sizeof(buf), &n, nullptr) && n) {
+        for (DWORD i = 0; i < n; i++) {
+            char c = buf[i];
+            if (c == '\n' || c == '\r') {
+                if (!line.empty() && !killed && !onLine(line)) { TerminateProcess(pi.hProcess, 1); killed = true; }
+                line.clear();
+            } else line += c;
+        }
+    }
+    if (!line.empty() && !killed) onLine(line);
+    CloseHandle(rd);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 0; GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    return killed ? -2 : (int)code;
+}
+uint64_t hash64(const std::string& s) {
+    uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
+    return h;
+}
+std::string appDataDir() {
+    wchar_t buf[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+    std::string d = n ? narrow(buf) : tempDir();
+    d += "\\VEdit";
+    CreateDirectoryW(widen(d).c_str(), nullptr);
+    return d;
+}
+}  // namespace ve

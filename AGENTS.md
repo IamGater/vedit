@@ -19,6 +19,17 @@ Run `vedit schema` for the complete format + operation reference (always up to d
    `vedit sheet p.json sheet.png --every 1 --cols 5` then look at the PNG; `vedit frame p.json 12.5 f.png`.
 5. **Render** — `vedit render p.json out.mp4 [--crf 18] [--encoder h264_nvenc]` (also .webm .gif .mp3).
 
+## Speech: transcripts and word-by-word captions
+
+- `vedit transcribe clip.mp4 --lang ru --json` returns `{"words":[{"word","start","end"}...]}` in SOURCE time.
+  Starts are acoustically aligned (~40 ms typical error), so you can cut exactly between words. To remove a
+  filler word at timeline position, `cut` from its start to the next word's start (map source → timeline with
+  `timeline = clip.start + (t - clip.in) / clip.speed`).
+- `vedit subtitles p.json [--lang ru] [--words 1] [--style classic|yellow|box|neon|minimal] [--upper]
+  [--position bottom|center|top] [--anim pop|fade|none] [--clips c1]` adds one caption clip per word on
+  track `SUB` (note `"auto-subtitle"`); re-running replaces them, transcripts are cached so restyling is instant.
+- First use needs the recogniser: `vedit setup-whisper --model turbo` (or `small` for speed).
+
 ## Key rules
 
 - Times are seconds. `start` = timeline position, `in` = source in-point, `duration` = timeline length,

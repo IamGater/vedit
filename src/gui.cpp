@@ -2,6 +2,7 @@
 // at preview resolution, decoders closed when idle. Immediate-mode drawing into one back buffer.
 #include "export.hpp"
 #include "audio.hpp"
+#include "subtitles.hpp"
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
@@ -208,6 +209,17 @@ struct App {
     bool snapping = true;
     std::string dragKind; std::wstring dragLabel;  // library drag payload (media/text/transition/filter/anim_in/anim_out)
     std::string libSel;              // highlighted library item
+    // auto subtitles
+    bool subPanel = false;
+    WhisperSetup subSetup;
+    std::thread subThread;
+    std::atomic<bool> subRunning{false}, subCancel{false};
+    std::atomic<double> subProg{0};
+    std::mutex subMx; std::string subStage, subError;
+    bool subDone = false, subOk = false, subInstall = false; int subCount = 0;
+    std::shared_ptr<Project> subResult;
+    std::string subLang = "auto", subModel = "turbo", subStyle = "classic", subPos = "bottom", subAnim = "pop", subScope = "all";
+    int subWords = 1; bool subUpper = false;
     int leftContentH = 0;
     bool editSync = false;
 } A;
@@ -961,6 +973,7 @@ static void drawTop() {
 
 // ======================= left: library =======================
 void dropOnTimeline(const std::string& kind, const std::string& value, int mx, int my);
+static void openSubPanel();
 static const struct { const wchar_t* icon; const wchar_t* label; } LTABS[] = {
     {L"", L"Медиа"}, {L"", L"Аудио"}, {L"", L"Текст"}, {L"", L"Переходы"}, {L"", L"Фильтры"}, {L"", L"Анимация"}};
 
@@ -1145,6 +1158,19 @@ static void drawLeft() {
             }
         }
     } else if (A.leftTab == 2) {
+        {   // auto subtitles (word-by-word)
+            RECT sb{x, y, x + w, y + S(74)};
+            size_t sid = hid("autosubs");
+            A.g.round(sb, (float)S(10), hovered(sid) ? mix(C::panel3, C::accent, 0.18f) : mix(C::panel2, C::accent, 0.10f));
+            A.g.round(sb, (float)S(10), C::accent, hovered(sid) ? 1.f : 0.6f, (float)S(1.2f));
+            RECT badge{sb.left + S(14), sb.top + S(18), sb.left + S(52), sb.top + S(56)};
+            A.g.round(badge, (float)S(8), C::accent);
+            A.g.text(badge, L"CC", A.fUIb, C::accentText, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            A.g.text({badge.right + S(14), sb.top + S(12), sb.right - S(10), sb.top + S(36)}, L"Автосубтитры", A.fTitle, C::text);
+            A.g.text({badge.right + S(14), sb.top + S(38), sb.right - S(10), sb.bottom - S(8)}, L"по одному слову, точно в момент речи", A.fSmall, C::text2);
+            addHit(RLeft, sb, sid, [](const MouseEv& e) { if (e.type == EvUp) openSubPanel(); }, nullptr, L"Распознать речь и создать субтитры слово-в-слово");
+            y += S(86);
+        }
         RECT ab{x, y, x + w, y + S(56)};
         size_t aid = hid("libtext0");
         A.g.round(ab, (float)S(10), hovered(aid) ? C::panel4 : C::panel3);
@@ -1411,7 +1437,7 @@ static void drawCenter() {
 // ======================= right: properties (tabs) =======================
 static void syncEdit(const Clip* c, RECT r) {
     if (!A.edit) return;
-    bool modal = A.exportPanel || A.exporting || A.exDone || A.home;
+    bool modal = A.exportPanel || A.exporting || A.exDone || A.home || A.subPanel;
     if (!c || c->type != ClipType::Text || modal) { if (IsWindowVisible(A.edit)) ShowWindow(A.edit, SW_HIDE); A.editClipId.clear(); return; }
     if (A.editClipId != c->id) {
         A.editSync = true;
@@ -1529,8 +1555,35 @@ static void drawRight() {
             y += S(50);
         };
         const std::string& tab = A.rightTab;
+        if (tab == "text" && cl->note == "auto-subtitle") {
+            RECT box{x - S(6), y, x + w + S(6), y + S(10)};
+            (void)box;
+            sectionTitle(x, y, w, L"Все автосубтитры");
+            auto restyle = [](const std::string& preset, const std::string& pos, bool upper) {
+                CaptionStyle st; st.preset = preset; st.position = pos; st.upper = upper; st.anim = A.subAnim;
+                int n = restyleCaptions(A.proj, st);
+                commit();
+                toast(L"Обновлено субтитров: " + std::to_wstring(n));
+            };
+            y += chips(R, x, y, w, {{"classic", L"Белый"}, {"yellow", L"Жёлтый"}, {"box", L"Плашка"}, {"neon", L"Неон"}, {"minimal", L"Минимал"}}, A.subStyle,
+                       [restyle](const std::string& v) { A.subStyle = v; restyle(v, A.subPos, false); }, "allsubstyle") + S(10);
+            y += chips(R, x, y, w, {{"bottom", L"Внизу"}, {"center", L"По центру"}, {"top", L"Вверху"}}, A.subPos,
+                       [restyle](const std::string& v) { A.subPos = v; restyle(A.subStyle, v, false); }, "allsubpos") + S(10);
+            int bw = (w - S(8)) / 2;
+            button(R, {x, y, x + bw, y + S(30)}, L"ЗАГЛАВНЫЕ", nullptr, 0, [restyle] { restyle(A.subStyle, A.subPos, true); }, "allsubupper", L"Сделать все слова заглавными");
+            button(R, {x + bw + S(8), y, x + w, y + S(30)}, L"Пересоздать", L"", 0, [] { openSubPanel(); }, "allsubredo", L"Снова распознать или выбрать другие настройки");
+            y += S(40);
+            double curSize = cl->size;
+            slider(R, {x, y, x + w, y + S(40)}, L"Размер всех субтитров", curSize, 20, 300, 0, 0, [liveOrCommit](double v, bool f) {
+                for (auto& t : A.proj.tracks) for (auto& c : t.clips) if (c.note == "auto-subtitle") { double k = v / std::max(1.0, c.size); c.size = v; c.strokeWidth = std::round(c.strokeWidth * k); }
+                liveOrCommit(f);
+            });
+            y += S(50);
+            A.g.fill({x, y, x + w, y + 1}, C::border);
+            y += S(10);
+        }
         if (tab == "text") {
-            sectionTitle(x, y, w, L"Текст");
+            sectionTitle(x, y, w, cl->note == "auto-subtitle" ? L"Это слово" : L"Текст");
             RECT er{x, y, x + w, y + S(80)};
             A.g.round({er.left - S(1), er.top - S(1), er.right + S(1), er.bottom + S(1)}, (float)S(8), C::panel3);
             RECT inner{er.left + S(8), er.top + S(6), er.right - S(8), er.bottom - S(6)};
@@ -2057,12 +2110,141 @@ static void drawHome() {
     }
 }
 
+// ======================= auto subtitles dialog =======================
+static void openSubPanel() {
+    stopPlayback();
+    A.subSetup = findWhisper();
+    A.subDone = false; A.subOk = false; A.subError.clear();
+    if (A.subSetup.ok && A.subSetup.model.find("turbo") == std::string::npos) A.subModel = "small";
+    A.subPanel = true;
+    invalidate(0xFF);
+}
+static void subThreadStart(std::function<void()> body) {
+    if (A.subThread.joinable()) A.subThread.join();
+    A.subRunning = true; A.subCancel = false; A.subProg = 0; A.subDone = false; A.subOk = false;
+    { std::lock_guard<std::mutex> lk(A.subMx); A.subStage.clear(); A.subError.clear(); }
+    A.subThread = std::thread([body] {
+        mediaInit();
+        body();
+        A.subRunning = false; A.subDone = true;
+        PostMessageW(A.hwnd, WM_APP + 4, 1, 0);
+    });
+}
+static bool subProgress(double f, const std::string& s) {
+    A.subProg = f;
+    { std::lock_guard<std::mutex> lk(A.subMx); A.subStage = s; }
+    PostMessageW(A.hwnd, WM_APP + 4, 0, 0);
+    return !A.subCancel.load();
+}
+static void startInstall(const std::string& model) {
+    A.subInstall = true;
+    subThreadStart([model] {
+        std::string err;
+        A.subOk = installWhisper(model, subProgress, err);
+        std::lock_guard<std::mutex> lk(A.subMx); A.subError = err;
+    });
+}
+static void startSubtitles() {
+    auto work = std::make_shared<Project>(A.proj);
+    std::vector<std::string> ids;
+    if (A.subScope == "selected") {
+        Clip* c = sel();
+        if (!c || (c->type != ClipType::Video && c->type != ClipType::Audio)) { toast(L"Выделите на таймлайне видео или аудио с речью", true); return; }
+        ids.push_back(c->id);
+    }
+    TranscribeOptions o;
+    o.language = A.subLang;
+    o.model = A.subModel;
+    CaptionStyle st;
+    st.wordsPerCaption = A.subWords; st.preset = A.subStyle; st.upper = A.subUpper; st.position = A.subPos; st.anim = A.subAnim;
+    A.subInstall = false;
+    subThreadStart([work, ids, o, st] {
+        TranscribeOptions oo = o;
+        oo.progress = subProgress;
+        std::string err; int n = 0;
+        A.subOk = generateSubtitles(*work, ids, oo, st, &n, err);
+        A.subCount = n;
+        if (A.subOk) A.subResult = work;
+        std::lock_guard<std::mutex> lk(A.subMx); A.subError = err == "cancelled" ? "Отменено" : err;
+    });
+}
+
+static void drawSubPanel() {
+    A.g.fill(A.rc[ROverlay], 0x000000, 0.6f);
+    addHit(ROverlay, A.rc[ROverlay], hid("subbg"), [](const MouseEv&) {});
+    bool running = A.subRunning, ready = A.subSetup.ok;
+    int cw = S(520), ch = S(running ? 230 : ready ? 560 : 330);
+    RECT r{(A.W - cw) / 2, (A.H - ch) / 2, (A.W + cw) / 2, (A.H + ch) / 2};
+    A.g.round(r, (float)S(16), C::panel2);
+    A.g.round(r, (float)S(16), C::border, 1, (float)S(1));
+    int x = r.left + S(24), w = cw - S(48), y = r.top + S(20);
+    A.g.text({x, y, x + w, y + S(28)}, L"Автосубтитры", A.fTitle, C::text);
+    if (!running) button(ROverlay, {r.right - S(52), y - S(2), r.right - S(20), y + S(30)}, L"", I::close, 2, [] { A.subPanel = false; invalidate(0xFF); }, "subx", L"Закрыть (Esc)");
+    y += S(32);
+    A.g.text({x, y, x + w, y + S(36)}, L"Каждое слово появляется ровно в тот момент, когда его произносят. Распознавание работает офлайн на вашем компьютере.", A.fSmall, C::text3, DT_WORDBREAK);
+    y += S(46);
+    if (running) {
+        std::string stage; { std::lock_guard<std::mutex> lk(A.subMx); stage = A.subStage; }
+        A.g.text({x, y, x + w, y + S(22)}, W(stage.empty() ? "Подготовка…" : stage), A.fUI, C::text2); y += S(32);
+        RECT bar{x, y, x + w, y + S(10)};
+        A.g.round(bar, (float)S(5), C::panel4);
+        A.g.round({bar.left, bar.top, bar.left + std::max(S(10), (int)(w * A.subProg.load())), bar.bottom}, (float)S(5), C::accent);
+        y += S(22);
+        A.g.text({x, y, x + w, y + S(22)}, std::to_wstring((int)(A.subProg.load() * 100)) + L"%", A.fUI, C::text2);
+        y += S(36);
+        button(ROverlay, {r.right - S(24) - S(120), y, r.right - S(24), y + S(34)}, L"Отмена", nullptr, 0, [] { A.subCancel = true; }, "subcancel");
+        return;
+    }
+    if (!ready) {
+        RECT box{x, y, x + w, y + S(84)};
+        A.g.round(box, (float)S(10), C::panel3);
+        A.g.text({box.left + S(14), box.top + S(10), box.right - S(14), box.bottom - S(8)},
+                 L"Нужно один раз скачать распознаватель речи whisper.cpp (~70 МБ) и языковую модель. Модель «Точная» лучше понимает русский, «Быстрая» в 3 раза быстрее.",
+                 A.fSmall, C::text2, DT_WORDBREAK);
+        y += S(100);
+        if (!A.subError.empty()) { A.g.text({x, y, x + w, y + S(36)}, W(A.subError), A.fSmall, C::danger, DT_WORDBREAK); y += S(40); }
+        int bw = (w - S(10)) / 2;
+        button(ROverlay, {x, y, x + bw, y + S(40)}, L"Точная (≈550 МБ)", I::add, 1, [] { startInstall("turbo"); }, "instturbo", L"large-v3-turbo: лучшее качество, ~1× реального времени на CPU");
+        button(ROverlay, {x + bw + S(10), y, x + w, y + S(40)}, L"Быстрая (≈470 МБ)", I::add, 0, [] { startInstall("small"); }, "instsmall", L"small: ~3× быстрее реального времени, чуть больше ошибок");
+        return;
+    }
+    auto row = [&](const wchar_t* label, const std::vector<std::pair<std::string, std::wstring>>& opts, std::string& cur, const char* key) {
+        A.g.text({x, y, x + w, y + S(18)}, label, A.fSmall, C::text2); y += S(22);
+        std::string* p = &cur;
+        y += chips(ROverlay, x, y, w, opts, cur, [p](const std::string& v) { *p = v; invalidate(1 << ROverlay); }, key) + S(12);
+    };
+    row(L"Язык речи", {{"auto", L"Определить"}, {"ru", L"Русский"}, {"en", L"English"}, {"uk", L"Українська"}, {"de", L"Deutsch"}, {"es", L"Español"}}, A.subLang, "sublang");
+    std::vector<std::pair<std::string, std::wstring>> models;
+    if (fileExists(A.subSetup.dir + "\\models\\ggml-large-v3-turbo-q5_0.bin")) models.push_back({"turbo", L"Точная"});
+    if (fileExists(A.subSetup.dir + "\\models\\ggml-small.bin")) models.push_back({"small", L"Быстрая"});
+    if (models.size() > 1) row(L"Распознавание", models, A.subModel, "submodel");
+    std::string words = std::to_string(A.subWords);
+    A.g.text({x, y, x + w, y + S(18)}, L"Слов на экране", A.fSmall, C::text2); y += S(22);
+    y += chips(ROverlay, x, y, w, {{"1", L"1 слово"}, {"2", L"2 слова"}, {"3", L"3 слова"}}, words, [](const std::string& v) { A.subWords = atoi(v.c_str()); invalidate(1 << ROverlay); }, "subwords") + S(12);
+    row(L"Стиль", {{"classic", L"Белый с обводкой"}, {"yellow", L"Жёлтый"}, {"box", L"На плашке"}, {"neon", L"Неон"}, {"minimal", L"Минимал"}}, A.subStyle, "substyle");
+    row(L"Положение", {{"bottom", L"Внизу"}, {"center", L"По центру"}, {"top", L"Вверху"}}, A.subPos, "subpos");
+    row(L"Появление слова", {{"pop", L"Поп"}, {"fade", L"Плавно"}, {"none", L"Сразу"}}, A.subAnim, "subanim");
+    toggle(ROverlay, {x, y, x + w / 2, y + S(30)}, L"ЗАГЛАВНЫЕ", A.subUpper, [](bool v) { A.subUpper = v; invalidate(1 << ROverlay); });
+    Clip* sc = sel();
+    bool canSel = sc && (sc->type == ClipType::Video || sc->type == ClipType::Audio);
+    if (!canSel && A.subScope == "selected") A.subScope = "all";
+    if (canSel) {
+        std::string* p = &A.subScope;
+        chips(ROverlay, x + w / 2 + S(10), y, w / 2 - S(10), {{"all", L"Все клипы"}, {"selected", L"Выделенный"}}, A.subScope, [p](const std::string& v) { *p = v; invalidate(1 << ROverlay); }, "subscope");
+    }
+    y += S(44);
+    if (!A.subError.empty()) { A.g.text({x, y - S(6), x + w - S(190), y + S(34)}, W(A.subError), A.fSmall, C::danger, DT_WORDBREAK); }
+    button(ROverlay, {r.right - S(24) - S(190), y, r.right - S(24), y + S(38)}, L"Создать субтитры", I::font, 1, [] { startSubtitles(); }, "subgo",
+           L"Старые автосубтитры будут заменены. Повторный запуск с другим стилем — мгновенно (кэш)");
+}
+
 // ======================= overlay: export dialog, popup menu, drag ghost, tooltip =======================
 static void drawOverlay() {
     if (A.home) { drawHome(); }
-    bool modal = A.exportPanel || A.exporting || A.exDone;
+    bool modal = A.exportPanel || A.exporting || A.exDone || A.subPanel;
     if (A.edit && modal && IsWindowVisible(A.edit)) { ShowWindow(A.edit, SW_HIDE); A.editClipId.clear(); }
-    if (modal && !A.home) {
+    if (A.subPanel && !A.home) drawSubPanel();
+    else if (modal && !A.home) {
         A.g.fill(A.rc[ROverlay], 0x000000, 0.6f);
         int cw = S(440), ch = S(A.exporting || A.exDone ? 210 : 340);
         RECT r{(A.W - cw) / 2, (A.H - ch) / 2, (A.W + cw) / 2, (A.H + ch) / 2};
@@ -2189,7 +2371,7 @@ static void paint(HDC hdc) {
     A.g.resize(A.W, A.H);
     layout();
     unsigned d = A.dirty;
-    if (A.exportPanel || A.exporting || A.exDone) d = 0xFF;
+    if (A.exportPanel || A.exporting || A.exDone || A.subPanel) d = 0xFF;
     if (A.popup || A.tipShow || (A.drag.mode == 5 && A.drag.moved)) d |= 1u << ROverlay;  // floating layers stay on top
     if (A.home) {  // start screen covers the editor
         d = 1u << ROverlay;
@@ -2212,7 +2394,7 @@ static void paint(HDC hdc) {
 }
 
 static const Hit* hitAt(int x, int y) {
-    bool modal = A.home || A.popup || A.exportPanel || A.exporting || A.exDone;
+    bool modal = A.home || A.popup || A.exportPanel || A.exporting || A.exDone || A.subPanel;
     auto& ov = A.hits[ROverlay];
     for (auto it = ov.rbegin(); it != ov.rend(); ++it) if (inRect(it->r, x, y)) return &*it;
     if (modal) return nullptr;
@@ -2233,6 +2415,7 @@ static void onKey(WPARAM vk) {
     double fr = 1.0 / A.proj.settings.fps;
     if (A.exportPanel && vk == VK_ESCAPE && !A.exporting) { A.exportPanel = false; A.exDone = false; invalidate(0xFF); return; }
     if (A.popup && vk == VK_ESCAPE) { A.popup = 0; invalidate(0xFF); return; }
+    if (A.subPanel) { if (vk == VK_ESCAPE && !A.subRunning) { A.subPanel = false; A.subDone = false; invalidate(0xFF); } return; }
     if (A.home) {
         if (ctrl && vk == 'N') { A.home = false; newProject(); invalidate(0xFF); }
         if (ctrl && vk == 'O') openDialog();
@@ -2357,6 +2540,25 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         case WM_APP + 3: if (!A.playing) invalidate(1 << RTimeline); return 0;
+        case WM_APP + 4:
+            if (w == 1) {
+                if (A.subThread.joinable()) A.subThread.join();
+                if (A.subInstall) {
+                    A.subSetup = findWhisper();
+                    A.subInstall = false;
+                    if (!A.subOk) toast(L"Загрузка не удалась: " + W(A.subError), true);
+                } else if (A.subOk && A.subResult) {
+                    std::string path = A.proj.path, dir = A.proj.dir;
+                    A.proj = *A.subResult; A.proj.path = path; A.proj.dir = dir;
+                    A.subResult.reset();
+                    A.selId.clear();
+                    commit();
+                    A.subPanel = false;
+                    toast(L"Готово: " + std::to_wstring(A.subCount) + L" субтитров. Стиль можно поменять справа, выделив любой из них");
+                }
+            }
+            invalidate(0xFF);
+            return 0;
         case WM_APP + 2:
             invalidate(1 << ROverlay);
             if (w == 1) { if (A.exThread.joinable()) A.exThread.join(); invalidate(0xFF); }
@@ -2477,6 +2679,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             { std::lock_guard<std::mutex> lk(A.rmx); A.rQuit = true; }
             A.rcv.notify_all();
             if (A.rthread.joinable()) A.rthread.join();
+            A.subCancel = true;
+            if (A.subThread.joinable()) A.subThread.join();
             MC.stop();
             if (A.exThread.joinable()) A.exThread.join();
             PostQuitMessage(0);

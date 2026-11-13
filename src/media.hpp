@@ -62,6 +62,7 @@ private:
     double bufStart = 0;     // source time of buf[0]
     int rate = 48000;
     bool eof = false;
+    double skip = 0;  // seconds of priming/decoder delay to drop (AAC in MP4)
 };
 
 // Still image loaded via WIC, downscaled to fit maxW x maxH.

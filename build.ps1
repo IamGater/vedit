@@ -20,8 +20,8 @@ $out = "$root\bin"; $obj = "$root\build"
 New-Item -ItemType Directory -Force $out, $obj | Out-Null
 $common = @("/nologo","/std:c++20","/EHsc","/utf-8","/W3","/DUNICODE","/D_UNICODE","/DNOMINMAX","/DWIN32_LEAN_AND_MEAN","/D_CRT_SECURE_NO_WARNINGS","/I$root\src","/Fo$obj\\","/MP")
 if ($Debug) { $common += @("/Od","/Zi","/MTd") } else { $common += @("/O2","/Oi","/GL","/MT","/DNDEBUG") }
-$core = @("src\json.cpp","src\project.cpp","src\media.cpp","src\compositor.cpp","src\audio.cpp","src\export.cpp","src\util.cpp","src\schema.cpp")
-$libs = @("mfplat.lib","mfreadwrite.lib","mfuuid.lib","ole32.lib","windowscodecs.lib","gdi32.lib","user32.lib","shell32.lib","winmm.lib","comdlg32.lib","shlwapi.lib","propsys.lib","uxtheme.lib","dwmapi.lib","comctl32.lib","oleaut32.lib","psapi.lib")
+$core = @("src\json.cpp","src\project.cpp","src\media.cpp","src\compositor.cpp","src\audio.cpp","src\export.cpp","src\util.cpp","src\schema.cpp","src\subtitles.cpp")
+$libs = @("mfplat.lib","mfreadwrite.lib","mfuuid.lib","ole32.lib","windowscodecs.lib","gdi32.lib","user32.lib","shell32.lib","winmm.lib","comdlg32.lib","shlwapi.lib","propsys.lib","uxtheme.lib","dwmapi.lib","comctl32.lib","oleaut32.lib","psapi.lib","urlmon.lib","wininet.lib")
 $lflags = @("/link","/INCREMENTAL:NO") ; if (-not $Debug) { $lflags += @("/LTCG","/OPT:REF","/OPT:ICF") }
 
 Push-Location $root

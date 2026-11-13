@@ -70,6 +70,9 @@ All ops run on a copy; if any fails nothing is saved. Array or {"ops":[...]}.
  4. vedit info p.json ; vedit validate p.json
  5. vedit sheet p.json sheet.png --count 12   (look at it) ; vedit frame p.json 3.5 f.png
  6. vedit render p.json out.mp4
+Speech: `vedit transcribe clip.mp4 --json` gives every word with start/end (cut on words, remove filler words);
+`vedit subtitles p.json --words 1 --style classic` adds word-by-word captions (clips with note "auto-subtitle"
+on track SUB; re-running replaces them). Captions are normal text clips: restyle them with set/apply.
 The GUI (VEditStudio.exe p.json) live-reloads the file whenever it changes on disk, so a human
 can watch and tweak while the agent edits.
 )";

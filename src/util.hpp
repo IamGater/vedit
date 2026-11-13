@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 #include <cstdint>
+#include <functional>
 
 namespace ve {
 
@@ -27,6 +28,11 @@ std::string findTool(const char* name);
 
 // Run a command line, capture stdout+stderr (merged). Returns exit code, -1 on spawn failure.
 int runCapture(const std::string& cmdline, std::string& output);
+
+// Run a command, calling onLine for every stdout/stderr line as it arrives; onLine returns false to kill the process.
+int runStreaming(const std::string& cmdline, const std::function<bool(const std::string&)>& onLine);
+uint64_t hash64(const std::string& s);
+std::string appDataDir();  // %LOCALAPPDATA%\VEdit (created)
 
 // Child process with stdin pipe we can write to (used to feed ffmpeg raw frames).
 struct PipeProcess {

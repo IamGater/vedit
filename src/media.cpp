@@ -367,9 +367,116 @@ struct AudioDecoder::Impl {
 };
 AudioDecoder::~AudioDecoder() { delete d; }
 
+// ---- MP4 edit list: Media Foundation ignores it, so AAC priming samples shift audio later than
+// ffmpeg/browsers play it. Returns the first audio track's edit-list media_time in seconds (0 if none).
+static uint64_t be(const uint8_t* p, int n) { uint64_t v = 0; for (int i = 0; i < n; i++) v = (v << 8) | p[i]; return v; }
+static double mp4AudioEditSkip(const std::string& path) {
+    FILE* f = _wfopen(widen(path).c_str(), L"rb");
+    if (!f) return 0;
+    // find moov among top-level boxes
+    std::vector<uint8_t> moov;
+    for (int guard = 0; guard < 64; guard++) {
+        uint8_t h[16];
+        if (fread(h, 1, 8, f) != 8) break;
+        uint64_t size = be(h, 4); std::string type((char*)h + 4, 4);
+        uint64_t hdr = 8;
+        if (size == 1) { if (fread(h + 8, 1, 8, f) != 8) break; size = be(h + 8, 8); hdr = 16; }
+        if (size < hdr && size != 0) break;
+        if (type == "moov") {
+            if (size == 0 || size > (64u << 20)) break;
+            moov.resize((size_t)(size - hdr));
+            if (fread(moov.data(), 1, moov.size(), f) != moov.size()) moov.clear();
+            break;
+        }
+        if (size == 0) break;
+        if (_fseeki64(f, (long long)(size - hdr), SEEK_CUR) != 0) break;
+    }
+    fclose(f);
+    if (moov.empty()) return 0;
+    // walk moov -> trak -> (edts/elst, mdia/hdlr, mdia/mdhd)
+    struct Box { size_t off, len; std::string type; };
+    auto children = [&](size_t off, size_t len) {
+        std::vector<Box> v;
+        size_t p = off, end = off + len;
+        while (p + 8 <= end) {
+            uint64_t s = be(&moov[p], 4); size_t hdr = 8;
+            if (s == 1 && p + 16 <= end) { s = be(&moov[p + 8], 8); hdr = 16; }
+            if (s < hdr || p + s > end) break;
+            v.push_back({p + hdr, (size_t)s - hdr, std::string((char*)&moov[p + 4], 4)});
+            p += (size_t)s;
+        }
+        return v;
+    };
+    for (auto& trak : children(0, moov.size())) {
+        if (trak.type != "trak") continue;
+        bool audio = false; uint32_t ts = 0; int64_t mediaTime = -1;
+        for (auto& b : children(trak.off, trak.len)) {
+            if (b.type == "mdia") for (auto& m : children(b.off, b.len)) {
+                if (m.type == "hdlr" && m.len >= 12) audio = std::string((char*)&moov[m.off + 8], 4) == "soun";
+                if (m.type == "mdhd" && m.len >= 24) ts = (uint32_t)(moov[m.off] == 1 ? be(&moov[m.off + 20], 4) : be(&moov[m.off + 12], 4));
+            }
+            if (b.type == "edts") for (auto& e : children(b.off, b.len)) {
+                if (e.type != "elst" || e.len < 8) continue;
+                int ver = moov[e.off];
+                uint32_t cnt = (uint32_t)be(&moov[e.off + 4], 4);
+                size_t q = e.off + 8, esz = ver == 1 ? 20 : 12;
+                for (uint32_t i = 0; i < cnt && q + esz <= e.off + e.len; i++, q += esz) {
+                    int64_t mt = ver == 1 ? (int64_t)be(&moov[q + 8], 8) : (int32_t)be(&moov[q + 4], 4);
+                    if (mt >= 0) { mediaTime = mt; break; }  // skip empty edits
+                }
+            }
+        }
+        if (audio) return (mediaTime > 0 && ts) ? (double)mediaTime / ts : 0;
+    }
+    return 0;
+}
+
+// ---- MP3: MF decodes the Xing/Info/LAME header frame as silence and does not drop the encoder delay.
+// Returns samples to skip (header frame + encoder delay from the LAME tag), 0 if there is no such header.
+static int mp3HeaderSkip(const std::string& path, int* rateOut) {
+    FILE* f = _wfopen(widen(path).c_str(), L"rb");
+    if (!f) return 0;
+    std::vector<uint8_t> b(64 * 1024);
+    size_t n = fread(b.data(), 1, b.size(), f);
+    fclose(f);
+    size_t p = 0;
+    if (n > 10 && !memcmp(b.data(), "ID3", 3)) {  // skip ID3v2
+        size_t sz = ((b[6] & 0x7F) << 21) | ((b[7] & 0x7F) << 14) | ((b[8] & 0x7F) << 7) | (b[9] & 0x7F);
+        p = 10 + sz + ((b[5] & 0x10) ? 10 : 0);
+        if (p >= n) {  // large tag: re-read after it
+            FILE* g = _wfopen(widen(path).c_str(), L"rb");
+            if (!g) return 0;
+            _fseeki64(g, (long long)p, SEEK_SET);
+            n = fread(b.data(), 1, b.size(), g); fclose(g); p = 0;
+        }
+    }
+    for (; p + 4 < n; p++) if (b[p] == 0xFF && (b[p + 1] & 0xE0) == 0xE0) break;
+    if (p + 200 >= n) return 0;
+    int ver = (b[p + 1] >> 3) & 3;  // 3 = MPEG1, 2 = MPEG2, 0 = MPEG2.5
+    int layer = (b[p + 1] >> 1) & 3;
+    if (layer != 1) return 0;       // layer III only
+    static const int rates[4][3] = {{11025, 12000, 8000}, {0, 0, 0}, {22050, 24000, 16000}, {44100, 48000, 32000}};
+    int ri = (b[p + 2] >> 2) & 3;
+    if (ri == 3 || ver == 1) return 0;
+    int rate = rates[ver][ri];
+    int spf = ver == 3 ? 1152 : 576;
+    size_t end = std::min(n, p + 2000);
+    size_t tag = 0;
+    for (size_t q = p + 4; q + 4 < end; q++) if (!memcmp(&b[q], "Xing", 4) || !memcmp(&b[q], "Info", 4)) { tag = q; break; }
+    if (!tag) return 0;
+    int delay = 576;
+    for (size_t q = tag; q + 24 < end; q++) if (!memcmp(&b[q], "LAME", 4) || !memcmp(&b[q], "Lavc", 4) || !memcmp(&b[q], "Lavf", 4)) {
+        delay = (b[q + 21] << 4) | (b[q + 22] >> 4);
+        break;
+    }
+    if (rateOut) *rateOut = rate;
+    return spf + delay;
+}
+
 bool AudioDecoder::open(const std::string& path) {
     delete d; d = new Impl;
     buf.clear(); eof = false;
+    skip = 0;
     if (FAILED(createReader(path, false, &d->r))) return false;
     IMFSourceReader* r = d->r;
     r->SetStreamSelection((DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
@@ -384,6 +491,22 @@ bool AudioDecoder::open(const std::string& path) {
     rate = (int)MFGetAttributeUINT32(cur, MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000);
     d->ch = (int)MFGetAttributeUINT32(cur, MF_MT_AUDIO_NUM_CHANNELS, 2);
     if (d->ch < 1) d->ch = 1;
+    if (getenv("VEDIT_DEBUG")) {
+        UINT32 bps = MFGetAttributeUINT32(cur, MF_MT_AUDIO_BITS_PER_SAMPLE, 0), ba = MFGetAttributeUINT32(cur, MF_MT_AUDIO_BLOCK_ALIGNMENT, 0);
+        GUID sub{}; cur->GetGUID(MF_MT_SUBTYPE, &sub);
+        fprintf(stderr, "[audio] %s rate=%d ch=%d bps=%u align=%u float=%d\n", path.c_str(), rate, d->ch, bps, ba, sub == MFAudioFormat_Float);
+    }
+    // AAC in MP4/MOV: MF outputs the encoder priming (edit list) plus one frame of decoder delay.
+    Com<IMFMediaType> nat;
+    GUID nsub{};
+    if (SUCCEEDED(r->GetNativeMediaType((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, &nat)) && SUCCEEDED(nat->GetGUID(MF_MT_SUBTYPE, &nsub)) && nsub == MFAudioFormat_AAC) {
+        UINT32 nrate = MFGetAttributeUINT32(nat, MF_MT_AUDIO_SAMPLES_PER_SECOND, 0);
+        if (nrate) skip = mp4AudioEditSkip(path) + 1024.0 / nrate;
+    } else if (nat && (nsub == MFAudioFormat_MP3 || nsub == MFAudioFormat_MPEG)) {
+        int mr = 0, s = mp3HeaderSkip(path, &mr);
+        if (s > 0 && mr > 0) skip = (double)s / mr;
+    }
+    if (getenv("VEDIT_DEBUG")) fprintf(stderr, "[audio] skip=%.4f s\n", skip);
     seek(0);
     return true;
 }
@@ -401,6 +524,20 @@ bool AudioDecoder::fill(double until) {
         Com<IMFSample> s;
         HRESULT hr = d->r->ReadSample((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, &idx, &flags, &ts, &s);
         if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) { eof = true; break; }
+        if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
+            // e.g. the AAC decoder first announces 32 kHz stereo (HE-AAC guess) and corrects it here
+            Com<IMFMediaType> cur;
+            if (SUCCEEDED(d->r->GetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, &cur))) {
+                int nr = (int)MFGetAttributeUINT32(cur, MF_MT_AUDIO_SAMPLES_PER_SECOND, rate);
+                int nc = (int)MFGetAttributeUINT32(cur, MF_MT_AUDIO_NUM_CHANNELS, d->ch);
+                if (getenv("VEDIT_DEBUG")) fprintf(stderr, "[audio] format changed: rate=%d ch=%d\n", nr, nc);
+                if (nr != rate && !buf.empty()) {  // keep timing of what is already buffered
+                    double t = bufStart + (double)(buf.size() / 2) / rate;
+                    buf.clear(); bufStart = t;
+                }
+                rate = nr; d->ch = std::max(1, nc);
+            }
+        }
         if (!s) continue;
         Com<IMFMediaBuffer> mb;
         if (FAILED(s->ConvertToContiguousBuffer(&mb))) continue;
@@ -437,6 +574,7 @@ bool AudioDecoder::fill(double until) {
 void AudioDecoder::read(double t, double step, float* out, int n) {
     std::fill(out, out + 2 * n, 0.f);
     if (!d || !d->r) return;
+    t += skip;  // compensate container/codec delay (see open)
     lastUse = nowSec();
     double bufEnd = bufStart + (double)(buf.size() / 2) / rate;
     if (t < bufStart - 1e-3 || t > bufEnd + 0.5 || (buf.empty() && eof)) seek(std::max(0.0, t - 0.01));

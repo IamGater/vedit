@@ -1,6 +1,7 @@
 // vedit — command-line interface for scripted / AI-driven editing.
 #include "export.hpp"
 #include "audio.hpp"
+#include "subtitles.hpp"
 #include <windows.h>
 #include <shellapi.h>
 #include <cstdio>
@@ -33,6 +34,10 @@ LOOK
   vedit probe <media...>                       duration, size, fps, audio
   vedit scenes <media> [--threshold 0.3]       scene-change timestamps (needs ffmpeg)
   vedit silence <media> [--noise -35] [--min 0.5]   silent ranges (needs ffmpeg)
+SPEECH (word-accurate, offline: whisper.cpp; first run: vedit setup-whisper [--model turbo|small])
+  vedit transcribe <media> [--lang auto|ru|en] [--model turbo|small] [--json]   words with exact start/end
+  vedit subtitles <p> [--words 1] [--style classic|yellow|box|neon|minimal] [--upper] [--position bottom|center|top]
+                  [--anim pop|fade|none] [--clips c1,c2] [--lang ru]   one-word captions synced to speech (track SUB)
 RENDER
   vedit render <p> <out.mp4|.mov|.mkv|.webm|.gif|.mp3|.wav> [--crf 20] [--preset medium]
                [--encoder libx264|h264_nvenc|hevc_nvenc|libx265] [--width W] [--from S] [--to S]
@@ -229,6 +234,49 @@ int main(int argc, char** argv) {
     auto need = [&](size_t n, const char* usage) { if (a.pos.size() < n) { fprintf(stderr, "usage: vedit %s\n", usage); return false; } return true; };
     std::string err;
 
+    if (cmd == "setup-whisper") {
+        std::string model = a.flag("--model", "small");
+        printf("installing speech recognition (whisper.cpp %s) + model '%s' into %s\\whisper ...\n", "b5454", model.c_str(), exeDir().c_str());
+        int last = -1;
+        bool ok = installWhisper(model, [&](double f, const std::string& s) {
+            int pc = (int)(f * 100);
+            if (pc != last && pc % 5 == 0) { fprintf(stderr, "%3d%%  %s\n", pc, s.c_str()); last = pc; }
+            return true;
+        }, err);
+        if (!ok) return fail(err);
+        WhisperSetup ws = findWhisper();
+        printf("ok: %s\n    model %s\n", ws.cli.c_str(), ws.model.c_str());
+        return 0;
+    }
+    if (cmd == "transcribe") {
+        if (!need(1, "transcribe <media> [--lang auto|ru|en|...] [--model turbo|small|path] [--json] [--no-cache]")) return 2;
+        TranscribeOptions o;
+        o.language = a.flag("--lang", "auto");
+        o.model = a.flag("--model");
+        o.useCache = !a.has("--no-cache");
+        bool tty = _isatty(_fileno(stderr));
+        int last = -1;
+        o.progress = [&](double f, const std::string& s) {
+            int pc = (int)(f * 100);
+            if (pc != last && (tty || pc % 10 == 0)) { fprintf(stderr, tty ? "\r%3d%% %s      " : "%d%% %s\n", pc, s.c_str()); last = pc; }
+            return true;
+        };
+        std::vector<SubWord> words; std::string lang;
+        bool ok = transcribe(absPath(a.pos[0]), o, words, lang, err);
+        if (tty) fprintf(stderr, "\n");
+        if (!ok) return fail(err);
+        if (a.has("--json")) {
+            Json j = Json::object(); j["language"] = lang;
+            Json arr = Json::array();
+            for (auto& w : words) { Json e = Json::object(); e["word"] = w.text; e["start"] = std::round(w.start * 1000) / 1000; e["end"] = std::round(w.end * 1000) / 1000; arr.push(e); }
+            j["words"] = arr;
+            printf("%s\n", j.dump(2).c_str());
+        } else {
+            printf("# language: %s, %zu words (start end word)\n", lang.c_str(), words.size());
+            for (auto& w : words) printf("%8.3f %8.3f  %s\n", w.start, w.end, w.text.c_str());
+        }
+        return 0;
+    }
     if (cmd == "_memtest") {  // internal: decoder memory benchmark
         auto priv = [] { PROCESS_MEMORY_COUNTERS_EX pm{}; GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pm, sizeof pm); return pm.PrivateUsage / 1048576.0; };
         printf("start %.1f MB\n", priv());
@@ -348,6 +396,37 @@ int main(int argc, char** argv) {
         std::vector<std::string> log;
         if (!ops::apply(p, ops, log, err)) return fail(err + " (nothing was changed)");
         for (auto& l : log) printf("%s\n", l.c_str());
+        return saveP(p);
+    }
+    if (cmd == "subtitles" || cmd == "captions") {
+        if (!need(1, "subtitles <project> [--clips c1,c2] [--lang auto] [--model turbo|small] [--words 1] [--style classic|yellow|box|neon|minimal] [--upper] [--position bottom|center|top] [--anim pop|fade|none] [--keep-punct]")) return 2;
+        if (!loadP(a.pos[0], p)) return 1;
+        TranscribeOptions o;
+        o.language = a.flag("--lang", "auto");
+        o.model = a.flag("--model");
+        CaptionStyle st;
+        st.wordsPerCaption = (int)a.num("--words", 1);
+        st.preset = a.flag("--style", "classic");
+        st.upper = a.has("--upper");
+        st.position = a.flag("--position", "bottom");
+        st.anim = a.flag("--anim", "pop");
+        st.stripPunct = !a.has("--keep-punct");
+        st.size = a.num("--size", 0);
+        std::vector<std::string> ids;
+        std::string cl = a.flag("--clips");
+        for (size_t s = 0; !cl.empty() && s <= cl.size();) { size_t e = cl.find(',', s); if (e == std::string::npos) e = cl.size(); if (e > s) ids.push_back(cl.substr(s, e - s)); s = e + 1; }
+        bool tty = _isatty(_fileno(stderr));
+        int last = -1;
+        o.progress = [&](double f, const std::string& s) {
+            int pc = (int)(f * 100);
+            if (pc != last && (tty || pc % 10 == 0)) { fprintf(stderr, tty ? "\r%3d%% %s      " : "%d%% %s\n", pc, s.c_str()); last = pc; }
+            return true;
+        };
+        int n = 0;
+        bool ok = generateSubtitles(p, ids, o, st, &n, err);
+        if (tty) fprintf(stderr, "\n");
+        if (!ok) return fail(err);
+        printf("added %d caption clips on track SUB (one per %d word%s)\n", n, st.wordsPerCaption, st.wordsPerCaption > 1 ? "s" : "");
         return saveP(p);
     }
     if (cmd == "frame") {
