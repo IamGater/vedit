@@ -324,6 +324,16 @@ static void pruneEmptyTracks(Project& p) {
     for (int i = 0; i < (int)p.tracks.size(); i++)
         if (!p.tracks[i].clips.empty() || i == firstV || i == firstA) keep.push_back(std::move(p.tracks[i]));
     p.tracks = std::move(keep);
+    // a transition only works between two clips that touch: once they are moved apart (or the previous clip
+    // is gone) the icon would just mislead, so drop it — CapCut does the same
+    for (auto& t : p.tracks)
+        for (size_t i = 0; i < t.clips.size(); i++) {
+            Clip& c = t.clips[i];
+            if (c.transition.type.empty()) continue;
+            bool touches = i > 0 && std::fabs(c.start - t.clips[i - 1].end()) <= 0.05;
+            bool overlap = i > 0 && c.start < t.clips[i - 1].end();  // transition tails overlap the previous clip
+            if (!touches && !overlap) c.transition = {};
+        }
 }
 // ---------- panel scrolling ----------
 static int scrollMax(int content, int view) { return std::max(0, content - view); }
@@ -1130,14 +1140,20 @@ static void splitAtPlayhead() {
     std::string err, nid;
     Clip* c = sel();
     std::string id;
+    // both parts must stay usable: a sliver of a frame or two can't even be grabbed on the timeline
+    double minPart = std::max(0.04, 1.5 / A.proj.settings.fps);
     if (c && A.playhead > c->start && A.playhead < c->end()) id = c->id;
     else {
         for (auto& t : A.proj.tracks) {
-            for (auto& x : t.clips) if (A.playhead > x.start + 0.01 && A.playhead < x.end() - 0.01) { id = x.id; break; }
+            for (auto& x : t.clips) if (A.playhead > x.start + minPart && A.playhead < x.end() - minPart) { id = x.id; break; }
             if (!id.empty()) break;
         }
     }
     if (id.empty()) { toast(L"Поставьте курсор (белую линию) на клип, чтобы разрезать", true); return; }
+    if (Clip* sc2 = A.proj.findClip(id); sc2 && (A.playhead < sc2->start + minPart || A.playhead > sc2->end() - minPart)) {
+        toast(L"Курсор у самого края клипа — отрезался бы кусочек в кадр. Сдвиньте курсор", true);
+        return;
+    }
     if (!ops::split(A.proj, id, A.playhead, &nid, err)) { toast(W(err), true); return; }
     A.selId = nid;
     commit();

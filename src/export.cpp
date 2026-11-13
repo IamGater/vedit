@@ -678,11 +678,11 @@ bool freezeFrame(Project& p, const std::string& id, double t, double dur, std::s
     if (t < c->start - 1e-3 || t > c->end() + 1e-3) { err = "курсор вне клипа"; return false; }
     double src = c->sourceAt(t - c->start);
     std::string secondId;
-    if (t > c->start + 0.02 && t < c->end() - 0.02) { if (!split(p, id, t, &secondId, err)) return false; }
+    if (t > c->start + 0.04 && t < c->end() - 0.04) { if (!split(p, id, t, &secondId, err)) return false; }
     Track& tr = p.tracks[ti];
     double at = std::clamp(t, p.findClip(id)->start, p.findClip(id)->end());
-    if (t >= p.findClip(id)->end() - 0.02) at = p.findClip(id)->end();
-    else if (t <= p.findClip(id)->start + 0.02) at = p.findClip(id)->start;  // before the clip: it shifts right too
+    if (t >= p.findClip(id)->end() - 0.04) at = p.findClip(id)->end();
+    else if (t <= p.findClip(id)->start + 0.04) at = p.findClip(id)->start;  // before the clip: it shifts right too
     for (auto& x : tr.clips) if (x.start >= at - 1e-6) x.start += dur;
     Clip f = *p.findClip(id);
     f.id = p.newClipId();
