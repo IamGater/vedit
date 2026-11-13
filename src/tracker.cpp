@@ -450,7 +450,7 @@ bool runProjectTrack(Project& p, const std::string& trackId, const std::function
     if (!o) { err = "нет трекера '" + trackId + "'"; return false; }
     const Clip* c = p.findClip(o->clip);
     if (!c || c->type != ClipType::Video) { err = "клип трекера не найден или не видео"; return false; }
-    double s0 = c->in, s1 = c->in + c->duration * c->speed;
+    double s0 = std::min(c->sourceAt(0), c->sourceAt(c->duration)), s1 = std::max(c->sourceAt(0), c->sourceAt(c->duration));  // reverse / speed curves
     std::vector<TrackPoint> pts;
     if (!trackObject(p.mediaPath(*c), o->anchors, s0, s1, pts, progress, err)) return false;
     o = p.findObjTrack(trackId);

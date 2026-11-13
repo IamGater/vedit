@@ -1117,7 +1117,7 @@ static void startExport() {
     o.transparent = A.exAlpha && (A.exFormat == "mov" || A.exFormat == "webm");
     if (vidFmt) o.codec = A.exCodec == "prores" && A.exFormat != "mov" ? "h264" : A.exCodec;
     o.hw = A.exGpu ? "auto" : "cpu";
-    { std::string e; A.exEncUsed = A.exFormat == "gif" || A.exFormat == "mp3" ? "" : resolveEncoder(o, e); }
+    A.exEncUsed.clear();
     if (A.exThread.joinable()) A.exThread.join();
     A.exporting = true; A.exCancel = false; A.exProg = 0; A.exDone = false;
     auto sn = getSnap();
@@ -1125,10 +1125,10 @@ static void startExport() {
         mediaInit();
         std::string err;
         bool ok = exportProject(sn->p, o, [](double f) { A.exProg = f; PostMessageW(A.hwnd, WM_APP + 2, 0, 0); return !A.exCancel.load(); }, err);
+        // results are published by the UI thread after join() (WM_APP+2, w=1): no data race with painting
         A.exOk = ok;
         A.exResult = ok ? o.out : err;
-        A.exDone = true;
-        A.exporting = false;
+        A.exEncUsed = ok ? o.usedEncoder : "";
         PostMessageW(A.hwnd, WM_APP + 2, 1, 0);
     });
     invalidate(0xFF);
@@ -3641,7 +3641,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         case WM_APP + 2:
             invalidate(1 << ROverlay);
-            if (w == 1) { if (A.exThread.joinable()) A.exThread.join(); invalidate(0xFF); }
+            if (w == 1) { if (A.exThread.joinable()) A.exThread.join(); A.exDone = true; A.exporting = false; invalidate(0xFF); }
             return 0;
         case WM_MBUTTONDOWN: {
             int x = GET_X_LPARAM(l), y = GET_Y_LPARAM(l);

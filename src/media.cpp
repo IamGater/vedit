@@ -151,6 +151,32 @@ static MediaInfo probeRaw(const std::string& path) {
                 if (SUCCEEDED(vt->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, (UINT8*)&ap, sizeof ap, nullptr))) { w = ap.Area.cx; h = ap.Area.cy; }
                 MFGetAttributeRatio(vt, MF_MT_FRAME_RATE, &n, &dn);
                 mi.hasVideo = w > 0; mi.width = (int)w; mi.height = (int)h; mi.fps = dn ? (double)n / dn : 0;
+                std::string ext = extLower(path);
+                if (mi.hasVideo && ext != "mp4" && ext != "mov" && ext != "m4v") {
+                    // MKV/WebM sources report MF_MT_FRAME_RATE unreliably (e.g. 15 for 30 fps): measure it from the
+                    // timestamps of the first compressed packets (no decoding needed)
+                    r->SetStreamSelection((DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
+                    r->SetStreamSelection((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
+                    std::vector<double> ts;
+                    for (int k = 0; k < 140 && ts.size() < 130; k++) {
+                        DWORD idx, flags = 0; LONGLONG t = 0; Com<IMFSample> s;
+                        if (FAILED(r->ReadSample((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &idx, &flags, &t, &s)) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) break;
+                        if (s) ts.push_back(t / 1e7);
+                    }
+                    std::sort(ts.begin(), ts.end());
+                    ts.erase(std::unique(ts.begin(), ts.end(), [](double x, double y) { return y - x < 1e-4; }), ts.end());
+                    // packets come in decode order (B-frames): the newest pts may still have holes below them,
+                    // so use the lower, contiguous part of the sorted stamps; a long span beats ms-rounded stamps
+                    if (ts.size() > 20) ts.resize(ts.size() * 3 / 4);
+                    if (ts.size() >= 4 && ts.back() > ts.front()) {
+                        double f = (ts.size() - 1) / (ts.back() - ts.front());
+                        double best = 0, bestErr = 0.006;
+                        for (double sr : {23.976, 24.0, 25.0, 29.97, 30.0, 48.0, 50.0, 59.94, 60.0, 90.0, 100.0, 119.88, 120.0, 144.0})
+                            if (std::fabs(f - sr) / sr < bestErr) { bestErr = std::fabs(f - sr) / sr; best = sr; }
+                        if (best > 0) f = best;
+                        if (f > 1 && f < 300 && std::fabs(f - mi.fps) > mi.fps * 0.001) mi.fps = f;
+                    }
+                }
             }
             Com<IMFMediaType> at;
             if (SUCCEEDED(r->GetNativeMediaType((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, &at))) {

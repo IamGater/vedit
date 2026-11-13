@@ -7,6 +7,7 @@
 #include "transcode.hpp"
 #include <windows.h>
 #include <shellapi.h>
+#include <shlwapi.h>
 #include <cstdio>
 #include <cmath>
 #include <algorithm>
@@ -351,6 +352,8 @@ int main(int argc, char** argv) {
         p.settings.width = (int)a.num("--width", 1920) & ~1;
         p.settings.height = (int)a.num("--height", 1080) & ~1;
         p.settings.fps = a.num("--fps", 30);
+        if (p.settings.width < 16 || p.settings.height < 16 || p.settings.width > 8192 || p.settings.height > 8192) return fail("--width/--height must be 16..8192");
+        if (!(p.settings.fps >= 1 && p.settings.fps <= 240)) return fail("--fps must be 1..240");
         if (a.has("--bg") && !parseColor(a.flag("--bg"), p.settings.background)) return fail("bad --bg color");
         Track v; v.id = "V1"; p.tracks.push_back(v);
         Track au; au.id = "A1"; au.audio = true; p.tracks.push_back(au);
@@ -411,6 +414,17 @@ int main(int argc, char** argv) {
         if (!need(2, "add <project> <media> [--track] [--start] [--in] [--duration] [--id] [key=value...]")) return 2;
         if (!loadP(a.pos[0], p)) return 1;
         {
+            // a shell user means the path relative to the CURRENT folder; the project stores it relative to itself
+            std::string arg = a.pos[1];
+            if (!fileExists(resolvePath(p.dir, arg)) && fileExists(absPath(arg))) {
+                std::string full = absPath(arg);
+                wchar_t rel[MAX_PATH];
+                if (PathRelativePathToW(rel, widen(p.dir).c_str(), FILE_ATTRIBUTE_DIRECTORY, widen(full).c_str(), 0)) {
+                    std::string r = narrow(rel);
+                    if (r.rfind(".\\", 0) == 0) r = r.substr(2);
+                    a.pos[1] = r;
+                } else a.pos[1] = full;  // another drive
+            }
             std::string media = resolvePath(p.dir, a.pos[1]);
             if (needsCompat(media)) {
                 fprintf(stderr, "format not decodable by Windows, converting once (cached)...\n");
@@ -507,7 +521,7 @@ int main(int argc, char** argv) {
         double bx, by, bw, bh;
         if (sscanf(bs.c_str(), "%lf,%lf,%lf,%lf", &bx, &by, &bw, &bh) != 4) return fail("--box x,y,w,h required (canvas pixels: top-left x,y + size; or with --source: normalised centre cx,cy,w,h of the source frame)");
         TrackAnchor an;
-        if (a.has("--source")) { an.box = {bx, by, bw, bh}; an.t = c->in + (at - c->start) * c->speed; }
+        if (a.has("--source")) { an.box = {bx, by, bw, bh}; an.t = c->sourceAt(at - c->start); }
         else {
             Timeline tl = Timeline::build(p);
             const Layer* L = nullptr;
@@ -682,8 +696,7 @@ int main(int argc, char** argv) {
         }, err);
         if (tty) fprintf(stderr, "\n");
         if (!ok) return fail(err);
-        std::string e2, enc = resolveEncoder(o, e2);
-        printf("rendered %s (%ss of video in %.1fs, %s)\n", o.out.c_str(), fmtNum((o.to > 0 ? o.to : p.duration()) - o.from).c_str(), nowSec() - t0, enc.empty() ? "audio" : enc.c_str());
+        printf("rendered %s (%ss of video in %.1fs, %s)\n", o.out.c_str(), fmtNum((o.to > 0 ? o.to : p.duration()) - o.from).c_str(), nowSec() - t0, o.usedEncoder.empty() ? "audio" : o.usedEncoder.c_str());
         return 0;
     }
     fprintf(stderr, "unknown command '%s'\n\n%s", cmd.c_str(), USAGE);

@@ -94,13 +94,15 @@ bool exportProject(const Project& p, const ExportOptions& o, const std::function
     bool audioOnly = ext == "mp3" || ext == "wav" || ext == "m4a" || ext == "aac" || ext == "flac" || ext == "ogg";
     std::string enc;
     if (!audioOnly && ext != "gif") { enc = resolveEncoder(o, err); if (enc.empty()) return false; }
-    if (exportOnce(p, o, enc, progress, err)) return true;
+    if (exportOnce(p, o, enc, progress, err)) { o.usedEncoder = ext == "gif" ? "gif" : enc; return true; }
     bool hw = enc.find("nvenc") != std::string::npos || enc.find("qsv") != std::string::npos || enc.find("amf") != std::string::npos;
     if (!hw || err == "cancelled" || !o.encoder.empty() || o.hw == "gpu") return false;
     // the GPU encoder failed mid-way (driver, session limit, odd size): redo on the CPU
     ExportOptions c = o; c.hw = "cpu";
     std::string e2 = resolveEncoder(c, err);
-    return exportOnce(p, c, e2, progress, err);
+    if (e2.empty() || !exportOnce(p, c, e2, progress, err)) return false;
+    o.usedEncoder = e2;
+    return true;
 }
 
 static bool exportOnce(const Project& p, const ExportOptions& o, const std::string& enc, const std::function<bool(double)>& progress, std::string& err) {

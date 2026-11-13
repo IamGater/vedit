@@ -17,6 +17,7 @@ struct ExportOptions {
     std::string hw = "auto";     // auto: GPU encoder (NVENC/QSV/AMF) when it works, else CPU | gpu | cpu
     bool transparent = false;    // alpha channel: .mov -> ProRes 4444, .webm -> VP9 with alpha
     std::string audioBitrate = "192k";
+    mutable std::string usedEncoder;  // out: encoder that produced the file ("" for audio-only), also after a GPU->CPU retry
 };
 // Encoder that exportProject would use for these options (may run a quick hardware test once).
 std::string resolveEncoder(const ExportOptions& o, std::string& err);

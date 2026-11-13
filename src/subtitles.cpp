@@ -211,6 +211,11 @@ static std::vector<SubWord> alignWords(const std::vector<RawWord>& words, const 
     const double MIX = 0.1, MAXLEAD = 0.45, DB = 35, TOL = 0.15, RISE = 3;
     const int MINPAUSE = 6, BACK = 5;
     int F = (int)env.size();
+    if (F == 0) {  // (almost) no audio: keep whisper's own timing
+        std::vector<SubWord> out;
+        for (auto& w : words) out.push_back({w.text, w.dtw.front(), std::max(w.dtw.back(), w.dtw.front() + 0.2)});
+        return out;
+    }
     double peak = pct(env, 0.95), floor10 = pct(env, 0.10);
     bool clean = floor10 < peak - 40 || vad.empty();
     double thr = peak - DB;
@@ -355,7 +360,8 @@ bool transcribe(const std::string& mediaPath, const TranscribeOptions& o, std::v
         runStreaming(cmd, [&](const std::string& line) {
             double a, b;
             const char* p = strstr(line.c_str(), "Speech segment");
-            if (p && sscanf(strstr(p, "start = "), "start = %lf, end = %lf", &a, &b) == 2) vad.push_back({a / 100.0, b / 100.0});
+            const char* q = p ? strstr(p, "start = ") : nullptr;
+            if (q && sscanf(q, "start = %lf, end = %lf", &a, &b) == 2) vad.push_back({a / 100.0, b / 100.0});
             return true;
         });
     }
@@ -472,11 +478,18 @@ bool generateSubtitles(Project& p, const std::vector<std::string>& clipIds, cons
     std::vector<TW> tw;
     for (auto* c : srcs) {
         auto& ws = byMedia[p.mediaPath(*c)];
-        double in0 = c->in, in1 = c->in + c->duration * c->speed;
+        if (c->freeze || c->reverse) continue;  // silent / backwards speech: nothing to caption
+        double in0 = c->sourceAt(0), in1 = c->sourceAt(c->duration);
+        // source time -> timeline time (inverse of sourceAt; monotonic, also for speed curves)
+        auto toTimeline = [c](double src) {
+            double lo = 0, hi = c->duration;
+            for (int k = 0; k < 40; k++) { double m = (lo + hi) / 2; if (c->sourceAt(m) < src) lo = m; else hi = m; }
+            return c->start + (lo + hi) / 2;
+        };
         for (auto& w : ws) {
             if (w.start < in0 - 0.02 || w.start >= in1) continue;
-            double a = c->start + (w.start - c->in) / c->speed;
-            double b = c->start + (std::min(w.end, in1) - c->in) / c->speed;
+            double a = toTimeline(std::max(w.start, in0));
+            double b = toTimeline(std::min(w.end, in1));
             tw.push_back({w.text, a, std::max(b, a + 0.05)});
         }
     }
