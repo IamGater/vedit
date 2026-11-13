@@ -83,48 +83,74 @@ struct Gfx {
     void round(RECT r, float rad, uint32_t c, float a = 1, float ring = 0) {
         GdiFlush();
         RECT q; if (!IntersectRect(&q, &r, &clip)) return;
-        rad = std::min({rad, (r.right - r.left) / 2.f, (r.bottom - r.top) / 2.f});
+        rad = std::min(rad, std::min((r.right - r.left) / 2.f, (r.bottom - r.top) / 2.f));
         float L = (float)r.left, T = (float)r.top, R = (float)r.right, B = (float)r.bottom;
+        auto mx3 = [](float a1, float b1, float c1) { return std::max(a1, std::max(b1, c1)); };
+        auto mn4 = [](float a1, float b1, float c1, float d1) { return std::min(std::min(a1, b1), std::min(c1, d1)); };
         auto cov = [&](float x, float y, float inset, float rr) {
             float l = L + inset, t = T + inset, ri = R - inset, b = B - inset;
-            float dx = std::max({l + rr - x, 0.f, x - (ri - rr)});
-            float dy = std::max({t + rr - y, 0.f, y - (b - rr)});
-            if (rr <= 0) return std::clamp(std::min({x - l, ri - x, y - t, b - y}) + 0.5f, 0.f, 1.f);
-            float d = (dx > 0 || dy > 0) ? std::sqrt(dx * dx + dy * dy) : 0;
-            float edge = std::min({x - l, ri - x, y - t, b - y});
-            float v = (dx > 0 && dy > 0) ? rr - d + 0.5f : edge + 0.5f;
+            float edge = mn4(x - l, ri - x, y - t, b - y);
+            if (rr <= 0) return std::clamp(edge + 0.5f, 0.f, 1.f);
+            float dx = mx3(l + rr - x, 0.f, x - (ri - rr));
+            float dy = mx3(t + rr - y, 0.f, y - (b - rr));
+            float v = (dx > 0 && dy > 0) ? rr - std::sqrt(dx * dx + dy * dy) + 0.5f : edge + 0.5f;
             return std::clamp(v, 0.f, 1.f);
+        };
+        auto covAt = [&](float fx, float fy) {
+            float v = cov(fx, fy, 0, rad);
+            if (ring > 0) v -= cov(fx, fy, ring, std::max(0.f, rad - ring));
+            return v;
         };
         int irad = (int)std::ceil(rad) + 1;
         int band = ring > 0 ? std::max(irad, (int)std::ceil(ring) + 2) : irad;  // outline: only this band is drawn
+        // Per row: per-pixel coverage only near the left/right ends (corners, side edges); the long middle of
+        // the row has one coverage value (1 inside, the top/bottom edge's value on edge rows). Cost ~ perimeter.
+        int zw = band;
+        int midL = std::max((int)q.left, (int)r.left + zw), midR = std::min((int)q.right, (int)r.right - zw);
         for (int y = q.top; y < q.bottom; y++) {
             uint32_t* row = px + (size_t)y * w;
             float fy = y + 0.5f;
-            bool cornerRow = y < r.top + irad || y >= r.bottom - irad;
             bool bandRow = y < r.top + band || y >= r.bottom - band;
-            for (int x = q.left; x < q.right; x++) {
-                bool edgeCol = x < r.left + irad || x >= r.right - irad;
-                if (ring > 0 && !bandRow && x >= r.left + band && x < r.right - band) {  // outline interior: nothing to draw
-                    x = std::min((int)q.right, (int)r.right - band) - 1;
-                    continue;
+            int xa = q.left, xb = q.right;
+            if (midL < midR) {
+                // middle span
+                if (ring > 0 && !bandRow) {}  // outline interior: nothing
+                else {
+                    float v = bandRow || ring > 0 ? covAt((L + R) / 2, fy) : 1.f;
+                    if (v >= 0.999f && a >= 0.999f) std::fill(row + midL, row + midR, c);
+                    else if (v > 0.003f) { float al = v * a; for (int k = midL; k < midR; k++) row[k] = bl(row[k], c, al); }
                 }
-                if (!ring && !cornerRow && !edgeCol) {  // interior span fast path
-                    int xe = std::min((int)q.right, (int)r.right - irad);
-                    if (a >= 0.999f) std::fill(row + x, row + xe, c);
-                    else for (int k = x; k < xe; k++) row[k] = bl(row[k], c, a);
-                    x = xe - 1;
-                    continue;
-                }
-                float fx = x + 0.5f;
-                float v = cov(fx, fy, 0, rad);
-                if (ring > 0) v -= cov(fx, fy, ring, std::max(0.f, rad - ring));
-                if (v > 0.003f) row[x] = bl(row[x], c, v * a);
+                xb = midL;  // left part below, right part after
             }
+            for (int x = xa; x < xb; x++) { float v = covAt(x + 0.5f, fy); if (v > 0.003f) row[x] = bl(row[x], c, v * a); }
+            if (midL < midR)
+                for (int x = midR; x < q.right; x++) { float v = covAt(x + 0.5f, fy); if (v > 0.003f) row[x] = bl(row[x], c, v * a); }
         }
     }
     void text(RECT r, const std::wstring& t, HFONT f, uint32_t c, UINT fmt = DT_LEFT | DT_VCENTER | DT_SINGLELINE) {
         SelectObject(dc, f);
         SetTextColor(dc, cref(c));
+        if ((fmt & DT_SINGLELINE) && !(fmt & (DT_WORDBREAK | DT_CALCRECT)) && t.find(L'\n') == std::wstring::npos) {
+            int n = (int)t.size();
+            if (!n) return;
+            SIZE sz{};
+            GetTextExtentPoint32W(dc, t.c_str(), n, &sz);
+            int availW = r.right - r.left;
+            std::wstring el;
+            const wchar_t* s = t.c_str();
+            if (sz.cx > availW && !(fmt & DT_NOCLIP)) {  // end ellipsis
+                SIZE ew{}; GetTextExtentPoint32W(dc, L"\u2026", 1, &ew);
+                int fit = 0; SIZE tmp{};
+                GetTextExtentExPointW(dc, s, n, std::max(0, availW - (int)ew.cx), &fit, nullptr, &tmp);
+                el.assign(s, (size_t)fit); el += L"\u2026";
+                s = el.c_str(); n = (int)el.size();
+                GetTextExtentPoint32W(dc, s, n, &sz);
+            }
+            int x = (fmt & DT_CENTER) ? r.left + (availW - sz.cx) / 2 : (fmt & DT_RIGHT) ? r.right - sz.cx : r.left;
+            int y = (fmt & DT_VCENTER) ? r.top + (r.bottom - r.top - sz.cy) / 2 : (fmt & DT_BOTTOM) ? r.bottom - sz.cy : r.top;
+            ExtTextOutW(dc, x, y, (fmt & DT_NOCLIP) ? 0 : ETO_CLIPPED, &r, s, (UINT)n, nullptr);
+            return;
+        }
         DrawTextW(dc, t.c_str(), (int)t.size(), &r, fmt | DT_NOPREFIX | ((fmt & DT_WORDBREAK) ? 0 : DT_END_ELLIPSIS));
     }
     int textW(const std::wstring& t, HFONT f) {
@@ -234,7 +260,7 @@ struct App {
     bool home = false;               // start screen
     std::string rightTab;            // active properties tab
     int popup = 0; RECT popupAnchor{};  // 1 = aspect-ratio menu, 2 = preview zoom, 3 = safe zones
-    std::wstring tipText; bool tipShow = false; POINT tipPos{};
+    std::wstring tipText; bool tipShow = false; POINT tipPos{}; RECT tipRect{};
     bool snapping = true;
     std::string dragKind; std::wstring dragLabel;  // library drag payload (media/text/transition/filter/anim_in/anim_out)
     std::string libSel;              // highlighted library item
@@ -271,6 +297,12 @@ struct App {
 static int S(float v) { return (int)std::lround(v * A.s); }
 static size_t hid(const std::string& k) { return std::hash<std::string>()(k); }
 static void invalidate(unsigned mask) { A.dirty |= mask; InvalidateRect(A.hwnd, nullptr, FALSE); }
+// regions a rectangle covers (to repaint only what was under a tooltip)
+static unsigned regionsUnder(const RECT& r) {
+    unsigned m = 1u << 5;  // ROverlay
+    for (int i = 0; i < 5; i++) { RECT q; if (IntersectRect(&q, &r, &A.rc[i])) m |= 1u << i; }
+    return m;
+}
 static void toast(const std::wstring& t, bool err = false) { A.toast = {t, nowSec() + (err ? 4.0 : 2.5), err}; invalidate(1 << RCenter); SetTimer(A.hwnd, 3, 300, nullptr); }
 static std::wstring W(const std::string& s) { return widen(s); }
 
@@ -553,7 +585,7 @@ static void seek(double t) {
 
 static void renderLoop() {
     mediaInit();
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
     Renderer r(1280, 720, std::min(4, (int)std::thread::hardware_concurrency()));
     r.decoderThreads = 2;
     Frame buf;
@@ -703,13 +735,20 @@ static void drawWave(const Clip& cl, const std::string& path, RECT band, uint32_
     if (!pk || pk->empty()) return;
     int mid = centred ? (band.top + band.bottom) / 2 : band.bottom - S(1), amp = centred ? (band.bottom - band.top) / 2 - S(2) : band.bottom - band.top - S(2);
     double g = cl.mute ? 0 : std::min(1.0, cl.volume);
-    for (int x = std::max(band.left, A.g.clip.left); x < std::min(band.right, A.g.clip.right); x++) {
-        double t = cl.sourceAt((x - band.left) / A.pxPerSec);
+    // straight into the back buffer (a fill() per column cost a GdiFlush and a rect clip each)
+    GdiFlush();
+    RECT q = A.g.clip;
+    int x0 = std::max(band.left, q.left), x1 = std::min(band.right, q.right);
+    bool linear = !cl.speedCurve.animated() && !cl.reverse && !cl.freeze;  // most clips: no curve integration per pixel
+    float alpha = centred ? 0.8f : 0.85f, gain = (float)(std::sqrt(g) * (centred ? 1.6 : 2.2));
+    for (int x = x0; x < x1; x++) {
+        double lt = (x - band.left) / A.pxPerSec;
+        double t = linear ? cl.in + std::min(lt, cl.duration) * cl.speed : cl.sourceAt(lt);
         size_t k = (size_t)(std::max(0.0, t) * 50);
         if (k >= pk->size()) { if (cl.reverse) continue; break; }
-        int a = std::min(amp, std::max(1, (int)((*pk)[k] * amp * std::sqrt(g) * (centred ? 1.6 : 2.2))));
-        if (centred) A.g.fill({x, mid - a, x + 1, mid + a}, wc, 0.8f);
-        else A.g.fill({x, mid - a, x + 1, mid}, wc, 0.85f);
+        int a = std::min(amp, std::max(1, (int)((*pk)[k] * amp * gain)));
+        int ya = std::max((int)q.top, mid - a), yb = std::min((int)q.bottom, centred ? mid + a : mid);
+        for (int y = ya; y < yb; y++) { uint32_t& px = A.g.px[(size_t)y * A.g.w + x]; px = Gfx::bl(px, wc, alpha); }
     }
 }
 static void drawBeatTicks(const Clip& cl, const std::string& path, RECT band) {
@@ -2766,8 +2805,9 @@ static void drawRight() {
                 v = std::max(0.05, std::round(v * 20) / 20);
                 double nd = c->duration * c->speed / v;
                 int ti; A.proj.findClip(c->id, &ti);
-                for (auto& o : A.proj.tracks[ti].clips) if (o.id != c->id && o.start >= c->end() - 1e-3) { nd = std::min(nd, o.start - c->start); break; }
-                c->duration = std::max(0.05, nd); c->speed = v;
+                double room = 1e18;  // up to the next clip on the track (it must never be overlapped)
+                for (auto& o : A.proj.tracks[ti].clips) if (o.id != c->id && o.start >= c->start + 1e-6) room = std::min(room, o.start - c->start);
+                c->duration = std::min(std::max(0.05, nd), std::max(c->duration, room)); c->speed = v;
             };
             y += chips(R, x, y, w, {{"0.25", L"0.25x"}, {"0.5", L"0.5x"}, {"1", L"1x"}, {"1.5", L"1.5x"}, {"2", L"2x"}, {"4", L"4x"}}, fmtNum(cl->speed),
                        [setSpeed](const std::string& v) { setSpeed(atof(v.c_str())); commit(); }, "speedc") + S(14);
@@ -3000,7 +3040,10 @@ void dropOnTimeline(const std::string& kind, const std::string& value, int mx, i
     applyEffect(kind, value, c->id);
 }
 
+double gTlT[6];  // diagnostics (VEDIT_DEBUG_PAINT): toolbar, ruler, rows, media, rest
 static void drawTimelineContent() {
+    double tt0 = nowSec();
+    for (double& v : gTlT) v = 0;
     RECT full = A.rc[RTimeline];
     A.g.fill(full, C::bg);
     RECT c = card(RTimeline);
@@ -3055,6 +3098,7 @@ static void drawTimelineContent() {
     A.g.text({zs.left - S(26), ty, zs.left - S(6), ty + bs}, I::zoomOut, A.fIconS, C::text3, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     A.g.text({zs.right + S(4), ty, zs.right + S(22), ty + bs}, I::zoomIn, A.fIconS, C::text3, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
+    GdiFlush(); gTlT[0] = (nowSec() - tt0) * 1000; tt0 = nowSec();
     RECT body = tlBody();
     RECT ruler{body.left, body.top - S(26), body.right, body.top};
     A.g.fill({c.left + S(6), ruler.bottom, c.right - S(6), ruler.bottom + 1}, C::border);
@@ -3085,6 +3129,7 @@ static void drawTimelineContent() {
         if (!m.label.empty()) A.g.text({mx + S(7), ruler.top, mx + S(60), ruler.top + S(14)}, W(m.label), A.fMicro, mc);
     }
     A.g.pop();
+    GdiFlush(); gTlT[1] = (nowSec() - tt0) * 1000; tt0 = nowSec();
     auto rows = tlRows();
     bool dropFx = A.drag.mode == 5 && A.drag.moved && dragTargetsClip();
     if (dropFx && A.dragKind == "filter") {  // over a video/photo: that clip; elsewhere: a new filter strip (insertion line)
@@ -3161,45 +3206,16 @@ static void drawTimelineContent() {
                 A.g.round(trr, (float)S(5), 0xffffff);
                 A.g.text(trr, L"", A.fIconS, C::bg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
-            if (dropFx && inRect(cr, A.mouse.x, A.mouse.y)) A.g.round(cr, (float)S(6), C::accent, 1, (float)S(2.5f));
-            else if (isSel) {
+            if (isSel) {
                 A.g.round(cr, (float)S(6), 0xffffff, 1, (float)S(2));
                 A.g.round({cr.left + S(3), cr.top + r.h / 2 - S(8), cr.left + S(6), cr.top + r.h / 2 + S(8)}, (float)S(1.5f), 0xffffff);
                 A.g.round({cr.right - S(6), cr.top + r.h / 2 - S(8), cr.right - S(3), cr.top + r.h / 2 + S(8)}, (float)S(1.5f), 0xffffff);
             }
         }
-        if (A.drag.mode == 1 && A.drag.moved && A.drag.targetRow == r.track && !A.drag.newTrack) {
-            if (Clip* dc = A.proj.findClip(A.drag.id)) {
-                int gx0 = tToX(A.drag.ghostStart), gx1 = tToX(A.drag.ghostStart + dc->duration);
-                RECT gr{gx0, r.y, gx1, r.y + r.h};
-                A.g.round(gr, (float)S(6), clipColor(*dc), 0.85f);
-                A.g.round(gr, (float)S(6), 0xffffff, 1, (float)S(2));
-                A.g.text({gr.left + S(8), gr.top, gr.right, gr.top + S(24)}, clipName(*dc), A.fSmall, C::text);
-            }
-        }
         A.g.pop();
     }
-    if (A.drag.mode == 1 && A.drag.moved && A.drag.newTrack && !rows.empty())
-        A.g.fill({body.left, rows.front().y - S(4), body.right, rows.front().y - S(2)}, C::accent);
-    if (A.drag.mode == 5 && A.drag.moved && A.dragKind == "transition" && inRect(A.rc[RTimeline], A.mouse.x, A.mouse.y)) {
-        if (Clip* b = findCut(A.mouse.x, A.mouse.y, S(80))) {
-            int cx = tToX(b->start);
-            for (auto& r : rows) {
-                bool has = false;
-                for (auto& x : A.proj.tracks[r.track].clips) if (&x == b) has = true;
-                if (!has) continue;
-                A.g.push({body.left, body.top, body.right, body.bottom});
-                A.g.round({cx - S(3), r.y - S(2), cx + S(3), r.y + r.h + S(2)}, (float)S(3), C::accent);
-                A.g.round({cx - S(10), r.y + r.h / 2 - S(10), cx + S(10), r.y + r.h / 2 + S(10)}, (float)S(6), 0xffffff);
-                A.g.text({cx - S(10), r.y + r.h / 2 - S(10), cx + S(10), r.y + r.h / 2 + S(10)}, L"\u21C4", A.fIconS, C::bg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                A.g.pop();
-            }
-        }
-    } else if (A.drag.mode == 5 && A.drag.moved && !dropFx && inRect(A.rc[RTimeline], A.mouse.x, A.mouse.y)) {
-        int px = tToX(snapT(xToT(A.mouse.x), ""));
-        A.g.fill({px - 1, body.top, px + 1, c.bottom - S(6)}, C::accent);
-    }
     A.g.pop();
+    GdiFlush(); gTlT[2] = (nowSec() - tt0) * 1000 - gTlT[3]; tt0 = nowSec();
     if (A.proj.duration() <= 0 && !rows.empty()) {
         // empty main track: big drop zone
         Row mr = rows.front();
@@ -3238,14 +3254,7 @@ static void drawTimelineContent() {
             }, LoadCursor(nullptr, IDC_ARROW), L"");
         }
     }
-    // marquee selection rectangle
-    if (A.drag.mode == 8 && A.drag.moved) {
-        RECT mr{std::min(A.drag.mx, (int)A.mouse.x), std::min(A.drag.my, (int)A.mouse.y), std::max(A.drag.mx, (int)A.mouse.x), std::max(A.drag.my, (int)A.mouse.y)};
-        A.g.push({body.left, body.top, body.right, body.bottom});
-        A.g.fill(mr, C::accent, 0.12f);
-        A.g.round(mr, 2, C::accent, 0.9f, 1.0f);
-        A.g.pop();
-    }
+    GdiFlush(); gTlT[4] = (nowSec() - tt0) * 1000;
     RECT area{body.left, ruler.top, body.right - S(8), body.bottom - S(4)};  // leave the scrollbars to themselves
     addHit(RTimeline, area, hid("tlbody"), [ruler](const MouseEv& e) {
         if (e.type == EvDown) {
@@ -3325,7 +3334,8 @@ static void drawTimelineContent() {
                     }
                 }
                 double end = o.start + o.duration;
-                double ns = std::clamp(frameSnap(snapT(o.start + dt, c->id)), std::min(lo, end - 0.05), end - 0.05);
+                // the neighbour wins over the minimum length (a clip shorter than 0.05 s next to it stays put)
+                double ns = std::clamp(frameSnap(snapT(o.start + dt, c->id)), lo, std::max(lo, end - 0.05));
                 double d = ns - o.start;  // > 0 trims, < 0 extends
                 c->start = ns; c->duration = end - ns;
                 if (media && !o.freeze && !o.reverse) c->in = d >= 0 ? o.sourceAt(d) : std::max(0.0, o.in + d * std::max(0.01, o.speedAt(0)));
@@ -3347,7 +3357,7 @@ static void drawTimelineContent() {
                         if (mi.ok && mi.duration > 0) hi = std::min(hi, o.start + o.duration + std::max(0.0, mi.duration - o.sourceAt(o.duration)) / sp);
                     } else hi = std::min(hi, o.start + o.duration + o.in / sp);  // reversed: the end shows `in`, can go down to 0
                 }
-                double ne = std::clamp(frameSnap(snapT(o.start + o.duration + dt, c->id)), o.start + 0.05, std::max(o.start + 0.05, hi));
+                double ne = std::clamp(frameSnap(snapT(o.start + o.duration + dt, c->id)), std::min(o.start + 0.05, hi), hi);
                 c->duration = ne - o.start;
                 if (media && !o.freeze && o.reverse) c->in = std::max(0.0, o.in - (c->duration - o.duration) * sp);  // first frame stays put
                 changed((1 << RTimeline) | (1 << RCenter) | (1 << RRight));
@@ -3432,12 +3442,11 @@ static std::string tlKey() {
     std::string sel = A.selId;
     for (auto& id : A.multi) sel += "," + id;
     char b[400];
-    bool dragMouse = A.drag.mode == 5 || A.drag.mode == 8;
-    snprintf(b, sizeof b, "%u|%u|%.6f|%d|%.6f|%zu|%d|%d|%.5f|%d|%d|%d|%d|%d|%d|%d|%.3f|%d|%d",
-             gProjGen, gMediaGen.load(), A.scrollT, A.scrollY, A.pxPerSec, A.hoverId, A.drag.mode, (int)A.drag.moved, A.drag.ghostStart,
-             A.drag.targetRow, (int)A.drag.newTrack, (int)A.snapping, (int)A.undo.empty(), (int)A.redo.empty(),
-             dragMouse ? (int)A.mouse.x : 0, dragMouse ? (int)A.mouse.y : 0, A.s, A.W, A.H);
-    return std::string(b) + "|" + A.dragKind + "|" + sel;
+    // (the dragged clip is drawn faded in the content; its ghost, the marquee and drop hints are overlays)
+    snprintf(b, sizeof b, "%u|%u|%.6f|%d|%.6f|%zu|%d|%d|%d|%d|%d|%.3f|%d|%d",
+             gProjGen, gMediaGen.load(), A.scrollT, A.scrollY, A.pxPerSec, A.hoverId, A.drag.mode == 1 && A.drag.moved ? 1 : 0,
+             (int)A.snapping, (int)A.undo.empty(), (int)A.redo.empty(), 0, A.s, A.W, A.H);
+    return std::string(b) + "|" + (A.drag.mode == 1 && A.drag.moved ? A.drag.id : std::string()) + "|" + sel;
 }
 static void drawPlayhead() {
     RECT c = card(RTimeline);
@@ -3451,6 +3460,57 @@ static void drawPlayhead() {
         A.g.round({px - S(6), ruler.top + S(2), px + S(6), ruler.top + S(14)}, (float)S(4), 0xffffff);
         A.g.pop();
     }
+}
+// Things that follow the mouse during drags: drawn on top of the cached timeline, so moving the mouse
+// doesn't redraw every clip.
+static void drawTimelineDragOverlay() {
+    if (!(A.drag.moved && (A.drag.mode == 1 || A.drag.mode == 5 || A.drag.mode == 8))) return;
+    RECT c = card(RTimeline);
+    RECT body = tlBody();
+    auto rows = tlRows();
+    A.g.push({body.left, body.top, body.right, body.bottom});
+    if (A.drag.mode == 1) {
+        Clip* dc = A.proj.findClip(A.drag.id);
+        if (dc && A.drag.newTrack && !rows.empty()) A.g.fill({body.left, rows.front().y - S(4), body.right, rows.front().y - S(2)}, C::accent);
+        else if (dc) for (auto& r : rows) if (r.track == A.drag.targetRow) {
+            int gx0 = tToX(A.drag.ghostStart), gx1 = tToX(A.drag.ghostStart + dc->duration);
+            RECT gr{gx0, r.y, gx1, r.y + r.h};
+            A.g.round(gr, (float)S(6), clipColor(*dc), 0.85f);
+            A.g.round(gr, (float)S(6), 0xffffff, 1, (float)S(2));
+            A.g.text({gr.left + S(8), gr.top, gr.right, gr.top + S(24)}, clipName(*dc), A.fSmall, C::text);
+        }
+    } else if (A.drag.mode == 8) {
+        RECT mr{std::min(A.drag.mx, (int)A.mouse.x), std::min(A.drag.my, (int)A.mouse.y), std::max(A.drag.mx, (int)A.mouse.x), std::max(A.drag.my, (int)A.mouse.y)};
+        A.g.fill(mr, C::accent, 0.12f);
+        A.g.round(mr, 2, C::accent, 0.9f, 1.0f);
+    } else if (inRect(A.rc[RTimeline], A.mouse.x, A.mouse.y)) {  // library item being dragged
+        bool onClip = false;
+        if (dragTargetsClip()) {
+            Clip* hc = clipAt(A.mouse.x, A.mouse.y);
+            if (hc && (A.dragKind != "filter" || hc->type == ClipType::Video || hc->type == ClipType::Image))
+                for (auto& r : rows) for (auto& x : A.proj.tracks[r.track].clips) if (&x == hc) {
+                    A.g.round({tToX(x.start) + 1, r.y, std::max(tToX(x.start) + S(4), tToX(x.end()) - 1), r.y + r.h}, (float)S(6), C::accent, 1, (float)S(2.5f));
+                    onClip = true;
+                }
+        }
+        if (A.dragKind == "transition") {
+            if (Clip* b = findCut(A.mouse.x, A.mouse.y, S(80))) {
+                int cx = tToX(b->start);
+                for (auto& r : rows) {
+                    bool has = false;
+                    for (auto& x : A.proj.tracks[r.track].clips) if (&x == b) has = true;
+                    if (!has) continue;
+                    A.g.round({cx - S(3), r.y - S(2), cx + S(3), r.y + r.h + S(2)}, (float)S(3), C::accent);
+                    A.g.round({cx - S(10), r.y + r.h / 2 - S(10), cx + S(10), r.y + r.h / 2 + S(10)}, (float)S(6), 0xffffff);
+                    A.g.text({cx - S(10), r.y + r.h / 2 - S(10), cx + S(10), r.y + r.h / 2 + S(10)}, L"\u21C4", A.fIconS, C::bg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                }
+            }
+        } else if (!onClip) {
+            int px = tToX(snapT(xToT(A.mouse.x), ""));
+            A.g.fill({px - 1, body.top, px + 1, c.bottom - S(6)}, C::accent);
+        }
+    }
+    A.g.pop();
 }
 static void drawTimeline() {
     RECT R = A.rc[RTimeline];
@@ -3469,6 +3529,7 @@ static void drawTimeline() {
             gTl.hits = A.hits[RTimeline]; gTl.key = key; gTl.r = R;
         }
     }
+    drawTimelineDragOverlay();
     drawPlayhead();
 }
 
@@ -3843,6 +3904,7 @@ static void drawOverlay() {
         int x = std::min((int)A.tipPos.x + S(12), A.W - w - S(6)), y = (int)A.tipPos.y + S(22);
         if (y + h > A.H - S(4)) y = A.tipPos.y - h - S(8);
         RECT r{x, y, x + w, y + h};
+        A.tipRect = r;
         A.g.round(r, (float)S(6), 0x050506, 0.96f);
         A.g.round(r, (float)S(6), C::border, 1, (float)S(1));
         A.g.text({r.left + S(10), r.top + S(6), r.right - S(10), r.bottom - S(6)}, A.tipText, A.fSmall, C::text, DT_WORDBREAK);
@@ -3881,6 +3943,7 @@ static void makeFonts() {
     if (A.edit) SendMessageW(A.edit, WM_SETFONT, (WPARAM)A.fEdit, TRUE);
 }
 
+extern double gTlT[6];
 static void paint(HDC hdc) {
     A.g.resize(A.W, A.H);
     layout();
@@ -3910,11 +3973,14 @@ static void paint(HDC hdc) {
     A.dirty = 0;
     GdiFlush();
     double bt0 = nowSec();
-    BitBlt(hdc, 0, 0, A.W, A.H, A.g.dc, 0, 0, SRCCOPY);
+    RECT u{0, 0, 0, 0};
+    if (d & (1u << ROverlay)) u = {0, 0, A.W, A.H};
+    else for (int r = 0; r < ROverlay; r++) if (d & (1u << r)) UnionRect(&u, &u, &A.rc[r]);
+    if (!IsRectEmpty(&u)) BitBlt(hdc, u.left, u.top, u.right - u.left, u.bottom - u.top, A.g.dc, u.left, u.top, SRCCOPY);
     static const bool dbg = getenv("VEDIT_DEBUG_PAINT") != nullptr;
     if (dbg) {
         static FILE* lf = _wfopen((widen(tempDir()) + L"\\vedit_paint.log").c_str(), L"w");
-        if (lf) { fprintf(lf, "%.3f mask=%02x top=%.1f left=%.1f right=%.1f center=%.1f tl=%.1f ov=%.1f blit=%.1f\n", nowSec(), d, regMs[0], regMs[1], regMs[2], regMs[3], regMs[4], regMs[5], (nowSec() - bt0) * 1000); fflush(lf); }
+        if (lf) { fprintf(lf, "%.3f mask=%02x top=%.1f left=%.1f right=%.1f center=%.1f tl=%.1f ov=%.1f blit=%.1f | tb=%.1f ruler=%.1f rows=%.1f media=%.1f rest=%.1f\n", nowSec(), d, regMs[0], regMs[1], regMs[2], regMs[3], regMs[4], regMs[5], (nowSec() - bt0) * 1000, gTlT[0], gTlT[1], gTlT[2], gTlT[3], gTlT[4]); fflush(lf); }
     }
 }
 
@@ -4053,6 +4119,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case WM_TIMER:
             if (w == 1) checkExternalChange();
             if (w == 3 && nowSec() >= A.toast.until) { KillTimer(h, 3); A.toast.text.clear(); invalidate(1 << RCenter); }
+            if (w == 7) { KillTimer(h, 7); invalidate((A.playing ? 0 : 1 << RTimeline) | (1 << RLeft)); return 0; }  // library cards show thumbnails too
             if (w == 6) {  // smooth panel scrolling
                 bool a1 = stepPanel(A.leftScroll, A.leftTarget), a2 = stepPanel(A.propScroll, A.propTarget), a3 = stepPanel(A.scrollY, A.tlYTarget);
                 invalidate((a1 ? 1 << RLeft : 0) | (a2 ? 1 << RRight : 0) | (a3 ? 1 << RTimeline : 0));
@@ -4100,7 +4167,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             invalidate((1 << RCenter) | (1 << RTimeline));
             return 0;
         }
-        case WM_APP + 3: invalidate((A.playing ? 0 : 1 << RTimeline) | (1 << RLeft)); return 0;  // library cards show thumbnails too
+        case WM_APP + 3: SetTimer(h, 7, 80, nullptr); return 0;  // thumbnails arrive in bursts: repaint at most every 80 ms
         case WM_APP + 6:  // proxy progress / done
             if (w == 1) { requestRender(); }
             invalidate(1 << RTop);
@@ -4204,21 +4271,21 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 };
                 unsigned mask = regOf(A.hoverId) | regOf(id);
                 A.hoverId = id;
-                if (A.tipShow) { A.tipShow = false; mask = 0xFF; }  // the tooltip covered other regions
+                if (A.tipShow) { A.tipShow = false; mask |= regionsUnder(A.tipRect); }  // repaint what the tooltip covered
                 A.tipText = ht ? ht->tip : L"";
                 if (!A.tipText.empty()) SetTimer(h, 4, 550, nullptr); else KillTimer(h, 4);
                 if (A.popup || A.home || A.exportPanel || A.exDone || A.subPanel) mask = 0xFF;
                 invalidate(mask);
-            } else if (A.tipShow && (std::abs(x - A.tipPos.x) > S(30) || std::abs(y - A.tipPos.y) > S(30))) { A.tipShow = false; invalidate(0xFF); }
+            } else if (A.tipShow && (std::abs(x - A.tipPos.x) > S(30) || std::abs(y - A.tipPos.y) > S(30))) { A.tipShow = false; invalidate(regionsUnder(A.tipRect)); }
             TRACKMOUSEEVENT tme{sizeof tme, TME_LEAVE, h, 0}; TrackMouseEvent(&tme);
             return 0;
         }
-        case WM_MOUSELEAVE: KillTimer(h, 4); if (A.hoverId || A.tipShow) { A.hoverId = 0; A.tipShow = false; invalidate(0xFF); } return 0;
+        case WM_MOUSELEAVE: KillTimer(h, 4); if (A.hoverId || A.tipShow) { A.hoverId = 0; A.tipShow = false; invalidate(0xFF); } return 0;  // rare: full repaint is fine
         case WM_SETCURSOR: if (LOWORD(l) == HTCLIENT) return TRUE; break;
         case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: {
             int x = GET_X_LPARAM(l), y = GET_Y_LPARAM(l);
             if (GetFocus() != h) SetFocus(h);
-            if (A.tipShow) { A.tipShow = false; invalidate(0xFF); }
+            if (A.tipShow) { A.tipShow = false; invalidate(regionsUnder(A.tipRect)); }
             KillTimer(h, 4);
             const Hit* ht = hitAt(x, y);
             if (!ht) return 0;
@@ -4338,6 +4405,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     mediaInit();
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);  // responsive UI even when other apps load the CPU
     loadPrefs();
     WNDCLASSEXW wc{sizeof wc};
     wc.style = CS_DBLCLKS;

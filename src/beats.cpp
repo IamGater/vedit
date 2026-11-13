@@ -30,6 +30,18 @@ static std::string diskFile(const std::string& path) {
 }
 
 std::shared_ptr<const BeatInfo> cachedBeats(const std::string& path) {
+    // called per clip on every timeline repaint: answer from memory (also "not analysed") for 2 s
+    static std::map<std::string, double> checkedAt;
+    double now = nowSec();
+    {
+        std::lock_guard<std::mutex> lk(gMx);
+        auto c = checkedAt.find(path);
+        if (c != checkedAt.end() && now - c->second < 2.0) {
+            auto it = gCache.find(path);
+            return it != gCache.end() ? it->second.second : nullptr;
+        }
+        checkedAt[path] = now;
+    }
     int64_t mt = fileMTime(path);
     if (!mt) return nullptr;
     {
@@ -39,7 +51,11 @@ std::shared_ptr<const BeatInfo> cachedBeats(const std::string& path) {
     }
     // disk cache
     std::string s; Json j;
-    if (!readFile(diskFile(path), s) || !Json::parse(s, j)) return nullptr;
+    if (!readFile(diskFile(path), s) || !Json::parse(s, j)) {
+        std::lock_guard<std::mutex> lk(gMx);
+        gCache.erase(path);  // nothing analysed (yet)
+        return nullptr;
+    }
     auto bi = std::make_shared<BeatInfo>();
     bi->bpm = j.get("bpm", 0.0);
     for (auto& v : j["beats"].items()) { bi->t.push_back(v[(size_t)0].num()); bi->strength.push_back((float)v[(size_t)1].num(1)); }

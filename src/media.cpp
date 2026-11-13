@@ -120,13 +120,22 @@ bool needsCompat(const std::string& path) {
     return bad;
 }
 static MediaInfo probeRaw(const std::string& path) {
+    // The UI asks for every clip on every repaint: re-checking the file on disk each time (a syscall, slow on
+    // external/HDD drives) made the timeline crawl, so a cached answer is trusted for 2 seconds.
+    struct Entry { int64_t mt; MediaInfo mi; double checked; };
     static std::mutex mtx;
-    static std::map<std::string, std::pair<int64_t, MediaInfo>> cache;
+    static std::map<std::string, Entry> cache;
+    double now = nowSec();
+    {
+        std::lock_guard<std::mutex> lk(mtx);
+        auto it = cache.find(path);
+        if (it != cache.end() && now - it->second.checked < 2.0) return it->second.mi;
+    }
     int64_t mt = fileMTime(path);
     {
         std::lock_guard<std::mutex> lk(mtx);
         auto it = cache.find(path);
-        if (it != cache.end() && it->second.first == mt) return it->second.second;
+        if (it != cache.end() && it->second.mt == mt) { it->second.checked = now; return it->second.mi; }
     }
     MediaInfo mi;
     if (!mt) { mi.error = "file not found"; return mi; }
@@ -189,7 +198,7 @@ static MediaInfo probeRaw(const std::string& path) {
         }
     }
     std::lock_guard<std::mutex> lk(mtx);
-    cache[path] = {mt, mi};
+    cache[path] = {mt, mi, now};
     return mi;
 }
 
