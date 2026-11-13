@@ -1,7 +1,13 @@
 // Object tracker. See tracker.hpp. Validated on a synthetic "game" sequence with exact ground truth
 // (fast motion, scale x3, rotation, camera shake/zoom, full-frame occlusion, look-alike decoy):
 //   plain VitTrack: 82% frames IoU>0.5, 49 frames lost
-//   this tracker, 1 anchor: ~97%, 0-6 frames lost; 2+ anchors: ~98%, 0 lost (centre error ~4-6% of object size).
+//   this tracker, 1 anchor: ~97%, 0-6 frames lost; 2+ anchors: ~98%, 0 lost (centre error ~3-6% of object size).
+// "Crowd" scenes (3 look-alike characters crossing in front of each other, explosions with flash/fire/smoke):
+//   1 anchor: 97-100% frames IoU>0.5 (previous version 65-85%: switched to the look-alike);
+//   + a correction anchor on a problem frame (also inside smoke): 99-100% (previous: 45-85%, a correction
+//   often broke another part). Key parts: template bank over all anchors (weighted by contrast), confidence
+//   relative to the object's usual score, coasting through occlusions, near-first re-acquisition with
+//   confirmation of far jumps, velocity seeded from the solved track, single-switch fusion between anchors.
 #include "tracker.hpp"
 #include "media.hpp"
 #include "onnxruntime_c_api.h"
@@ -177,30 +183,62 @@ void cropTensor(const Img& im, const Box& b, double factor, int n, std::vector<f
     }
 }
 
+// Template bank: one template per user anchor. A template outlined on a bad frame (smoke, flash, motion
+// blur) has little detail, so each template's response is weighted by its contrast relative to the best.
 struct Vit {
     Ort* ort;
-    std::vector<float> tmpl, search;
-    float conf[256], size[512], off[512];
-    void setTemplate(const Img& im, const Box& b) { cropTensor(im, b, 2.0, 128, tmpl, nullptr); }
-    Res run(const Img& im, const Box& b) {
+    std::vector<std::vector<float>> bank;
+    std::vector<double> quality;
+    std::vector<float> search;
+    float conf[256], size[512], off[512];      // combined over the bank
+    float c1[256], s1[512], o1[512];           // one template
+    void addTemplate(const Img& im, const Box& b) {
+        std::vector<float> t;
+        cropTensor(im, b, 2.0, 128, t, nullptr);
+        // contrast of the central part (the object, not the context around it)
+        double m = 0, v = 0; int n = 0;
+        for (int ch = 0; ch < 3; ch++) for (int y = 32; y < 96; y++) for (int x = 32; x < 96; x++) { double q = t[(size_t)ch * 16384 + y * 128 + x]; m += q; v += q * q; n++; }
+        m /= n; v = v / n - m * m;
+        bank.push_back(std::move(t));
+        quality.push_back(std::sqrt(std::max(0.0, v)));
+    }
+    void finishBank() {
+        double mx = 1e-9;
+        for (double q : quality) mx = std::max(mx, q);
+        for (double& q : quality) q = std::clamp(q / mx, 0.15, 1.0);
+    }
+    // search around `b`; candidates are weighted by a gaussian prior around (px,py) with sigma in object sizes
+    Res nearRes{};  // best peak within nearR object sizes of the prior centre (set by run)
+    Res run(const Img& im, const Box& b, double px, double py, double objSz, double sigma, double nearR = 0.8) {
         double sz;
         cropTensor(im, b, 4.0, 256, search, &sz);
-        if (!ort->run(tmpl, search, conf, size, off)) return {b, 0};
-        // soft cosine window: prefer peaks near the predicted position (objects don't teleport),
-        // the raw confidence is still reported so loss detection is unaffected
-        static double winW = getenv("VEDIT_TRACK_WIN") ? atof(getenv("VEDIT_TRACK_WIN")) : 0.3;
-        int bi = 0; double best = -1;
+        std::fill(conf, conf + 256, -1.f);
+        for (size_t k = 0; k < bank.size(); k++) {
+            if (!ort->run(bank[k], search, c1, s1, o1)) return {b, 0};
+            float q = (float)quality[k];
+            for (int i = 0; i < 256; i++) {
+                float v = c1[i] * q;
+                if (v > conf[i]) { conf[i] = v; size[i] = s1[i]; size[256 + i] = s1[256 + i]; off[i] = o1[i]; off[256 + i] = o1[256 + i]; }
+            }
+        }
+        double x0 = b.cx - sz / 2, y0 = b.cy - sz / 2;
+        int bi = 0, ni = -1; double best = -1, nbest = -1;
         for (int i = 0; i < 256; i++) {
-            double hx = 0.5 - 0.5 * std::cos(2 * 3.14159265358979 * ((i % 16) + 1) / 17.0);
-            double hy = 0.5 - 0.5 * std::cos(2 * 3.14159265358979 * ((i / 16) + 1) / 17.0);
-            double v = conf[i] * ((1 - winW) + winW * hx * hy);
+            double cx = x0 + (i % 16 + 0.5) / 16 * sz, cy = y0 + (i / 16 + 0.5) / 16 * sz;
+            double d = std::hypot(cx - px, cy - py) / std::max(1.0, objSz);
+            if (d <= nearR && conf[i] > nbest) { nbest = conf[i]; ni = i; }
+            static double floorP = getenv("VEDIT_TRK_FLOOR") ? atof(getenv("VEDIT_TRK_FLOOR")) : 0.5;
+            double prior = floorP + (1 - floorP) * std::exp(-0.5 * (d / sigma) * (d / sigma));  // objects don't teleport
+            double v = conf[i] * prior;
             if (v > best) { best = v; bi = i; }
         }
-        int iy = bi / 16, ix = bi % 16;
-        double cx = (ix + off[bi]) / 16, cy = (iy + off[256 + bi]) / 16;
-        double w = size[bi], h = size[256 + bi];
-        double x0 = b.cx - sz / 2, y0 = b.cy - sz / 2;
-        return {{x0 + cx * sz, y0 + cy * sz, std::max(2.0, w * sz), std::max(2.0, h * sz)}, conf[bi]};
+        auto at = [&](int k) -> Res {
+            int iy = k / 16, ix = k % 16;
+            double cx = (ix + off[k]) / 16, cy = (iy + off[256 + k]) / 16;
+            return {{x0 + cx * sz, y0 + cy * sz, std::max(2.0, size[k] * sz), std::max(2.0, size[256 + k] * sz)}, conf[k]};
+        };
+        nearRes = ni >= 0 ? at(ni) : Res{b, -1};
+        return at(bi);
     }
 };
 
@@ -242,27 +280,34 @@ struct Frames {
     }
 };
 
+static bool trkDebug() { static bool d = getenv("VEDIT_TRK_DEBUG") != nullptr; return d; }
 using Prog = std::function<bool(int)>;  // called per processed frame; false = cancel
 
 // Track from frame `from` towards `to` (inclusive), template taken at `from` with box b0.
-bool runDir(Frames& F, Vit& vit, const Params& P, int from, int to, Box b0, std::vector<Res>& out, const Prog& prog) {
+bool runDir(Frames& F, Vit& vit, const Params& P, int from, int to, Box b0, std::vector<Res>& out, const Prog& prog, double vx0 = 0, double vy0 = 0) {
     bool backward = to < from;
     int step = backward ? -1 : 1;
     Img im;
     if (!F.get(from, backward, im)) return false;
-    vit.setTemplate(im, b0);
     out.assign(F.n, Res{b0, -1});
     out[from] = {b0, 1.0};
-    Box box = b0; double vx = 0, vy = 0; int lost = 0;
+    Box box = b0; double vx = vx0, vy = vy0; int lost = 0;
+    // typical confidence on THIS object: a hit far below it is usually something else (background,
+    // a look-alike half-covering the target), so it's treated as "hidden" and the motion model coasts
+    double ref = -1;
+    static double relAcc = getenv("VEDIT_TRK_REL") ? atof(getenv("VEDIT_TRK_REL")) : 0.6;
     Box candBox{}; int candRun = 0;
     for (int i = from + step; backward ? i >= to : i <= to; i += step) {
         if (!F.get(i, backward, im)) break;
         double sz = std::sqrt(box.w * box.h);
         Box pred{std::clamp(box.cx + vx, 0.0, (double)im.w), std::clamp(box.cy + vy, 0.0, (double)im.h), box.w, box.h};
-        Res r = vit.run(im, pred);
+        static double sig0 = getenv("VEDIT_TRK_SIGMA") ? atof(getenv("VEDIT_TRK_SIGMA")) : 1.0;
+        double sigma = std::min(3.0, sig0 + 0.06 * lost);  // search radius grows (slowly) while the object is hidden
+        Res r = vit.run(im, pred, pred.cx, pred.cy, sz, sigma);
+        Res nearHit = vit.nearRes;
         if (r.s < P.lostThr) {
             for (double mul : {2.0, 3.0}) {
-                Res r2 = vit.run(im, {pred.cx, pred.cy, box.w * mul, box.h * mul});
+                Res r2 = vit.run(im, {pred.cx, pred.cy, box.w * mul, box.h * mul}, pred.cx, pred.cy, sz, sigma);
                 if (r2.s > r.s) r = r2;
             }
         }
@@ -273,31 +318,56 @@ bool runDir(Frames& F, Vit& vit, const Params& P, int from, int to, Box b0, std:
                 int cols = (int)std::ceil(im.w / st), rows = (int)std::ceil(im.h / st);
                 while (cols * rows > 120) { st *= 1.25; cols = (int)std::ceil(im.w / st); rows = (int)std::ceil(im.h / st); }
                 for (int gy = 0; gy < rows; gy++) for (int gx = 0; gx < cols; gx++) {
-                    Res r2 = vit.run(im, {(gx + 0.5) * st, (gy + 0.5) * st, box.w * mul, box.h * mul});
+                    Res r2 = vit.run(im, {(gx + 0.5) * st, (gy + 0.5) * st, box.w * mul, box.h * mul}, pred.cx, pred.cy, sz, sigma);
                     if (r2.s > r.s) r = r2;
                 }
             }
         }
+        double acc = ref > 0 ? std::max(P.accept, relAcc * ref) : P.accept;
+        // a weak hit near the prediction may be the object coming out of cover: look again centred on it
+        // (the network is more confident about objects in the middle of its search window)
+        if (nearHit.s > 0.2 && nearHit.s < acc) {
+            Res r2 = vit.run(im, {nearHit.b.cx, nearHit.b.cy, box.w, box.h}, pred.cx, pred.cy, sz, sigma);
+            Res n2 = vit.nearRes;
+            if (trkDebug()) fprintf(stderr, "[trk]   refine near %.2f -> %.2f (best %.2f)\n", nearHit.s, n2.s, r2.s);
+            if (n2.s > nearHit.s) nearHit = n2;
+        }
+        // a valid hit right where the motion model expects the object beats a stronger one further away
+        // (a look-alike walking past after the smoke clears)
+        if (nearHit.s >= acc && nearHit.s >= 0.6 * r.s) r = nearHit;
         double dist = std::hypot(r.b.cx - pred.cx, r.b.cy - pred.cy) / std::max(1.0, sz);
-        bool ok = r.s >= P.accept;
-        if (ok && lost > 0 && dist > P.reacqDist) {
+        // away from where the object should be (after a loss, or a sudden jump) only a confident hit counts:
+        // smoke, fire and half-covered look-alikes produce mediocre matches all around
+        static double farD = getenv("VEDIT_TRK_FARD") ? atof(getenv("VEDIT_TRK_FARD")) : 0.6;
+        if ((lost > 0 && dist > farD) || dist > 1.0) acc = std::max(acc, ref > 0 ? 0.75 * ref : 0.5);
+        bool ok = r.s >= acc;
+        // far jump after a loss (a look-alike?) must persist over several frames; after a long loss even a
+        // moderate distance counts as far — the object usually reappears near where it was heading
+        if (ok && lost > 0 && dist > (lost >= P.globalAfter ? 1.0 : P.reacqDist)) {
             // far jump after a loss (possible look-alike): require confirmation over several frames
             if (candRun > 0 && std::hypot(r.b.cx - candBox.cx, r.b.cy - candBox.cy) < sz) candRun++;
             else candRun = 1;
             candBox = r.b;
             ok = candRun >= P.confirm && r.s >= P.confirmS;
         }
+        if (trkDebug()) fprintf(stderr, "[trk] %s i=%d pred=%.0f,%.0f v=%.1f,%.1f det=%.0f,%.0f s=%.2f acc=%.2f dist=%.2f lost=%d ok=%d\n",
+            backward ? "B" : "F", i, pred.cx, pred.cy, vx, vy, r.b.cx, r.b.cy, r.s, acc, dist, lost, (int)ok);
         if (ok) {
             double k = std::sqrt(r.b.w * r.b.h) / std::max(1.0, sz);
             k = std::clamp(k, 1 / P.maxScale, P.maxScale);
             double nsz = sz * k, ar = std::clamp(r.b.w / std::max(1.0, r.b.h), 0.25, 4.0);
             Box nb{r.b.cx, r.b.cy, nsz * std::sqrt(ar), nsz / std::sqrt(ar)};
-            if (lost == 0) { vx = P.velA * (nb.cx - box.cx) + (1 - P.velA) * vx; vy = P.velA * (nb.cy - box.cy) + (1 - P.velA) * vy; }
+            bool strong = ref < 0 || r.s >= 0.8 * ref;
+            if (lost == 0 && strong) { vx = P.velA * (nb.cx - box.cx) + (1 - P.velA) * vx; vy = P.velA * (nb.cy - box.cy) + (1 - P.velA) * vy; }
+            if (strong) ref = ref < 0 ? r.s : 0.9 * ref + 0.1 * r.s;
             box = nb; lost = 0; candRun = 0;
             out[i] = {box, r.s};
         } else {
             lost++;
-            vx *= 0.85; vy *= 0.85;
+            // hidden (smoke, another character in front): keep moving as before for a while, then slow down
+            static double dampL = getenv("VEDIT_TRK_DAMP") ? atof(getenv("VEDIT_TRK_DAMP")) : 0.98;
+            double damp = lost <= 12 ? dampL : 0.85;
+            vx *= damp; vy *= damp;
             box = pred;
             out[i] = {pred, 0.0};
         }
@@ -343,6 +413,12 @@ bool trackObject(const std::string& media, const std::vector<TrackAnchor>& ancho
     anchors.erase(std::unique(anchors.begin(), anchors.end(), [](auto& x, auto& y) { return x.first == y.first; }), anchors.end());
 
     Vit vit{&ort};
+    for (auto& a : anchors) {  // template bank: every anchor's look (the user may outline on a bad frame)
+        Img aim;
+        if (!F.get(a.first, false, aim)) { err = "не удалось декодировать кадр"; return false; }
+        vit.addTemplate(aim, a.second);
+    }
+    vit.finishBank();
     Params P;
     // total work for progress
     long long total = anchors.front().first + (F.n - 1 - anchors.back().first);
@@ -355,6 +431,15 @@ bool trackObject(const std::string& media, const std::vector<TrackAnchor>& ancho
         return true;
     };
     std::vector<Res> fused(F.n, Res{anchors.front().second, -1});
+    auto velBefore = [&](int a, double& vx, double& vy) {
+        vx = vy = 0;
+        std::vector<double> dx, dy;
+        for (int i = std::max(1, a - 12); i <= a - 4; i++)
+            if (fused[i].s > 0 && fused[i - 1].s > 0) { dx.push_back(fused[i].b.cx - fused[i - 1].b.cx); dy.push_back(fused[i].b.cy - fused[i - 1].b.cy); }
+        if (dx.size() < 3) return;
+        std::nth_element(dx.begin(), dx.begin() + dx.size() / 2, dx.end()); vx = dx[dx.size() / 2];
+        std::nth_element(dy.begin(), dy.begin() + dy.size() / 2, dy.end()); vy = dy[dy.size() / 2];
+    };
     std::vector<Res> a, b;
     // before first anchor: backward
     if (anchors.front().first > 0) {
@@ -364,27 +449,37 @@ bool trackObject(const std::string& media, const std::vector<TrackAnchor>& ancho
     // between anchors: forward + backward, fused
     for (size_t k = 0; k + 1 < anchors.size(); k++) {
         int i0 = anchors[k].first, i1 = anchors[k + 1].first;
-        if (!runDir(F, vit, P, i0, i1, anchors[k].second, a, prog) || !runDir(F, vit, P, i1, i0, anchors[k + 1].second, b, prog)) {
+        double vx0, vy0; velBefore(i0, vx0, vy0);
+        if (!runDir(F, vit, P, i0, i1, anchors[k].second, a, prog, vx0, vy0) || !runDir(F, vit, P, i1, i0, anchors[k + 1].second, b, prog)) {
             err = cancelled ? "cancelled" : "ошибка трекинга: " + ort.error; return false;
         }
+        // The true path starts at anchor k (forward pass a is right there) and ends at anchor k+1 (backward
+        // pass b). Where they disagree one of them followed something else: switch from a to b once, at the
+        // point that maximises the summed confidence (both passes use the same template bank, so scores compare).
+        int nseg = i1 - i0 + 1;
+        std::vector<double> pre(nseg + 1, 0), suf(nseg + 1, 0);
+        for (int k = 0; k < nseg; k++) pre[k + 1] = pre[k] + std::max(0.0, a[i0 + k].s);
+        for (int k = nseg - 1; k >= 0; k--) suf[k] = suf[k + 1] + std::max(0.0, b[i0 + k].s);
+        int cut = 0; double bestSum = -1;
+        for (int k = 0; k <= nseg; k++) if (pre[k] + suf[k] > bestSum) { bestSum = pre[k] + suf[k]; cut = k; }
         for (int i = i0; i <= i1; i++) {
             const Res& fa = a[i]; const Res& fb = b[i];
-            double t = (double)(i - i0) / std::max(1, i1 - i0);
             double sa = std::max(0.0, fa.s), sb = std::max(0.0, fb.s);
+            double sz = std::sqrt(fa.b.w * fa.b.h);
+            bool agree = std::hypot(fa.b.cx - fb.b.cx, fa.b.cy - fb.b.cy) <= sz * 0.5;
+            if (!agree) { fused[i] = i - i0 < cut ? fa : fb; continue; }
+            double t = (double)(i - i0) / std::max(1, i1 - i0);
             double wa = (sa + 1e-3) * std::pow(1 - t, 1.5) + (sa > 0 ? 1e-3 : 0);
             double wb = (sb + 1e-3) * std::pow(t, 1.5) + (sb > 0 ? 1e-3 : 0);
-            double sz = std::sqrt(fa.b.w * fa.b.h);
-            if (std::hypot(fa.b.cx - fb.b.cx, fa.b.cy - fb.b.cy) > sz * 0.5) fused[i] = wa >= wb ? fa : fb;
-            else {
-                double w = wa / std::max(1e-9, wa + wb);
-                fused[i] = {{w * fa.b.cx + (1 - w) * fb.b.cx, w * fa.b.cy + (1 - w) * fb.b.cy, w * fa.b.w + (1 - w) * fb.b.w, w * fa.b.h + (1 - w) * fb.b.h}, std::max(sa, sb)};
-            }
+            double w = wa / std::max(1e-9, wa + wb);
+            fused[i] = {{w * fa.b.cx + (1 - w) * fb.b.cx, w * fa.b.cy + (1 - w) * fb.b.cy, w * fa.b.w + (1 - w) * fb.b.w, w * fa.b.h + (1 - w) * fb.b.h}, std::max(sa, sb)};
         }
         fused[i0] = {anchors[k].second, 1}; fused[i1] = {anchors[k + 1].second, 1};
     }
     // after last anchor: forward
     if (anchors.back().first < F.n - 1) {
-        if (!runDir(F, vit, P, anchors.back().first, F.n - 1, anchors.back().second, a, prog)) { err = cancelled ? "cancelled" : "ошибка трекинга: " + ort.error; return false; }
+        double vx0, vy0; velBefore(anchors.back().first, vx0, vy0);
+        if (!runDir(F, vit, P, anchors.back().first, F.n - 1, anchors.back().second, a, prog, vx0, vy0)) { err = cancelled ? "cancelled" : "ошибка трекинга: " + ort.error; return false; }
         for (int i = anchors.back().first; i < F.n; i++) fused[i] = a[i];
     }
     if (getenv("VEDIT_TRACK_RAW")) {  // diagnostics: unprocessed per-frame results
