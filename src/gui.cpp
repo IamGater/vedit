@@ -4235,12 +4235,18 @@ static void drawTimeline() {
         for (int y = 0; y < H; y++) memcpy(A.g.px + (size_t)(R.top + y) * A.g.w + R.left, gTl.px.data() + (size_t)y * W, (size_t)W * 4);
         A.hits[RTimeline] = gTl.hits;
     } else {
+        // hover fades of the toolbar/track buttons are tweens: while one is running the cached pixels hold a
+        // half-faded frame, so the cache is only reused once every tween here has settled
+        unsigned bit = 1u << RTimeline, before = A.animMask & bit;
+        A.animMask &= ~bit;
         drawTimelineContent();
+        bool animating = (A.animMask & bit) != 0;
+        A.animMask |= before;
         GdiFlush();
         if (W > 0 && H > 0 && R.right <= A.g.w && R.bottom <= A.g.h) {
             gTl.px.resize((size_t)W * H);
             for (int y = 0; y < H; y++) memcpy(gTl.px.data() + (size_t)y * W, A.g.px + (size_t)(R.top + y) * A.g.w + R.left, (size_t)W * 4);
-            gTl.hits = A.hits[RTimeline]; gTl.key = key; gTl.r = R;
+            gTl.hits = A.hits[RTimeline]; gTl.key = animating ? std::string() : key; gTl.r = R;
         }
     }
     drawTimelineDragOverlay();
