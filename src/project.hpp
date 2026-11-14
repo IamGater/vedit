@@ -43,6 +43,17 @@ struct ObjTrack {
     bool sample(double t, TrackPoint& out) const;  // linear interpolation, clamps to ends
 };  // transitions + in/out animation presets
 
+// Corner pin (perspective): the clip is drawn into a quad. Corners TL, TR, BR, BL as x,y canvas fractions.
+// Keys (local clip time + 8 values, e.g. from planar tracking) override the static corners when present.
+struct CornerPin {
+    bool on = false;
+    double c[8] = {0.3, 0.3, 0.7, 0.3, 0.7, 0.7, 0.3, 0.7};
+    std::vector<std::array<double, 9>> keys;  // [t, x0,y0, x1,y1, x2,y2, x3,y3], sorted by t
+    double depthBlur = 0;                     // extra softening of the far (compressed) part, 0..1
+    void at(double lt, double out[8]) const;
+    void setAt(double lt, const double v[8]);  // writes a key at lt when keyed, else the static corners
+};
+
 struct Clip {
     std::string id, src, note;
     ClipType type = ClipType::Video;
@@ -104,6 +115,9 @@ struct Clip {
     double temperature = 0, tint = 0, hue = 0, highlights = 0, shadows = 0, vignette = 0, sharpen = 0;
     std::vector<std::pair<double, double>> curve;  // master tone curve points (0..1)
     std::string lut; double lutMix = 1;            // .cube 3D LUT
+    CornerPin pin;                                 // perspective: draw into 4 corners
+    bool cutout = false;                           // keep only the person/character (needs `vedit cutout` analysis)
+    std::string cutoutOf;                          // linked cut-out copy: picture, timing and look follow this clip
     double stabStrength = 0;                       // 0 = off
     std::vector<std::array<float, 3>> stabData;    // [source t, x, y] cumulative camera motion (normalised)
     // ---- effect clip (adjustment layer: processes everything below it) ----

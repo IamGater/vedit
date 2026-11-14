@@ -47,6 +47,7 @@ private:
     void applyEffect(const Clip& c, double lt, double strength, Frame& out, const Timeline& tl, double t);
     void applyEffectFull(const Clip& c, double lt, double strength, Frame& out, const Timeline& tl, double t);
     Frame fxKeep;  // frame before a masked effect (reused buffer)
+    std::vector<Frame> pinMips;  // mip chain of the corner-pinned layer being drawn
     std::vector<uint32_t> fxTmp;
     std::string fxDir;  // project folder (LUT paths of filter strips)
     std::map<std::string, std::unique_ptr<Source>> sources;

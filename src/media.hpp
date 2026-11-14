@@ -26,6 +26,7 @@ MediaInfo probeMedia(const std::string& path);  // cached by path+mtime, thread-
 // They are made by transcode.hpp (ffmpeg). Names derive from path+size+mtime, so edits to the source invalidate them.
 std::string compatPath(const std::string& src);
 std::string proxyPath(const std::string& src);
+std::string derivedPath(const std::string& src, const std::string& suffix);  // other per-file analysis data (mattes...)
 void setProxiesEnabled(bool on);
 bool proxiesEnabled();
 // True when the file is media Media Foundation can't fully decode and no compat copy exists yet.

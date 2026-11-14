@@ -73,6 +73,13 @@ Tracks: "kind" video|audio, optional "muted", "hidden". Clips on one track must 
  curve     [[0.25,0.18],[0.75,0.82]]   tone curve points (in,out) 0..1 (that one = S-contrast)
  lut       "looks/teal.cube"  lut_mix 1     3D LUT (.cube)
  stabilize {"strength":0.6}   data is filled by `vedit stabilize p.json <clip>` (analysis, needs the clip)
+ corner_pin  perspective: the picture/text/video is drawn into 4 corners (TL TR BR BL, canvas fractions),
+           e.g. lying on the floor: [[0.38,0.6],[0.62,0.6],[0.85,0.9],[0.15,0.9]]  or
+           {"corners":[...], "depth_blur":0.3 (softer far edge), "keys":[[t, x0,y0,x1,y1,x2,y2,x3,y3],...]}
+           keys (clip-local t) are written by `vedit floor` (planar tracking: sticks to the moving floor).
+           x/y/scale/rotation are ignored while the pin is on.  null = off
+ cutout    true: show only the person/character of a video (AI matte, `vedit cutout` / `vedit occlude`)
+ cutout_of clip id: this cut-out copy draws that clip (same frame, position, crop, colour) — made by `occlude`
 ### effect clips ("type":"effect") — adjustment layer: processes everything on tracks BELOW it
  mask      same object as above, but x,y,w,h are fractions of the CANVAS: the effect (or filter strip)
            applies only inside that area, e.g. blur a licence plate, invert a circle; invert = outside

@@ -237,6 +237,32 @@ bool clipFromJson(const Json& j, Clip& c, std::string& err) {
             }
         } else if (s.isNull()) { c.stabStrength = 0; c.stabData.clear(); }
     }
+    if (j.has("corner_pin")) {
+        const Json& q = j["corner_pin"];
+        auto corners = [&](const Json& a) {
+            if (!a.isArr() || a.size() != 4) return false;
+            for (size_t i = 0; i < 4; i++) { if (!a[i].isArr() || a[i].size() < 2) return false; c.pin.c[i * 2] = a[i][(size_t)0].num(); c.pin.c[i * 2 + 1] = a[i][(size_t)1].num(); }
+            return true;
+        };
+        if (q.isNull() || (q.isBool() && !q.boolean())) { c.pin.on = false; c.pin.keys.clear(); }
+        else if (q.isArr()) { if (!corners(q)) { err = "corner_pin: expected [[x,y],[x,y],[x,y],[x,y]] (TL TR BR BL)"; return false; } c.pin.on = true; }
+        else if (q.isObj()) {
+            c.pin.on = q.getBool("on", true);
+            if (q.has("corners") && !corners(q["corners"])) { err = "corner_pin.corners: expected 4 [x,y] points (TL TR BR BL)"; return false; }
+            c.pin.depthBlur = std::clamp(q.get("depth_blur", c.pin.depthBlur), 0.0, 1.0);
+            if (q.has("keys")) {
+                c.pin.keys.clear();
+                for (auto& k : q["keys"].items()) {
+                    if (!k.isArr() || k.size() != 9) { err = "corner_pin.keys: each key is [t, x0,y0, x1,y1, x2,y2, x3,y3]"; return false; }
+                    std::array<double, 9> e; for (size_t i = 0; i < 9; i++) e[i] = k[i].num();
+                    c.pin.keys.push_back(e);
+                }
+                std::sort(c.pin.keys.begin(), c.pin.keys.end(), [](auto& a, auto& b) { return a[0] < b[0]; });
+            }
+        }
+    }
+    c.cutout = j.getBool("cutout", c.cutout);
+    c.cutoutOf = j.get("cutout_of", c.cutoutOf.c_str());
     c.effect = j.get("effect", c.effect.c_str());
     c.fxIntensity = j.get("intensity", c.fxIntensity); c.fxSpeed = j.get("fx_speed", c.fxSpeed);
     c.beatSync = j.getBool("beat_sync", c.beatSync); c.beatEvery = j.get("beat_every", c.beatEvery);
@@ -367,6 +393,23 @@ Json clipToJson(const Clip& c) {
     putd("shadows", c.shadows); putd("vignette", c.vignette); putd("sharpen", c.sharpen);
     if (!c.curve.empty()) { Json a = Json::array(); for (auto& pt : c.curve) { Json e = Json::array(); e.push(pt.first); e.push(pt.second); a.push(e); } j["curve"] = a; }
     if (!c.lut.empty()) { j["lut"] = c.lut; if (c.lutMix != 1) j["lut_mix"] = c.lutMix; }
+    if (c.pin.on || !c.pin.keys.empty()) {
+        auto r5 = [](double v) { return std::round(v * 100000) / 100000; };
+        Json q = Json::object();
+        if (!c.pin.on) q["on"] = false;
+        Json cs = Json::array();
+        for (int i = 0; i < 4; i++) { Json e = Json::array(); e.push(r5(c.pin.c[i * 2])); e.push(r5(c.pin.c[i * 2 + 1])); cs.push(e); }
+        q["corners"] = cs;
+        if (c.pin.depthBlur > 0) q["depth_blur"] = c.pin.depthBlur;
+        if (!c.pin.keys.empty()) {
+            Json ks = Json::array();
+            for (auto& k : c.pin.keys) { Json e = Json::array(); e.push(std::round(k[0] * 1000) / 1000); for (int i = 1; i < 9; i++) e.push(r5(k[i])); ks.push(e); }
+            q["keys"] = ks;
+        }
+        j["corner_pin"] = q;
+    }
+    if (c.cutout) j["cutout"] = true;
+    if (!c.cutoutOf.empty()) j["cutout_of"] = c.cutoutOf;
     if (c.stabStrength > 0 || !c.stabData.empty()) {
         Json s = Json::object(); s["strength"] = c.stabStrength;
         Json d = Json::array();
@@ -573,6 +616,24 @@ void Project::sortClips() {
     for (auto& t : tracks) std::stable_sort(t.clips.begin(), t.clips.end(), [](const Clip& a, const Clip& b) { return a.start < b.start; });
 }
 
+void CornerPin::at(double lt, double out[8]) const {
+    if (keys.empty()) { for (int i = 0; i < 8; i++) out[i] = c[i]; return; }
+    if (lt <= keys.front()[0]) { for (int i = 0; i < 8; i++) out[i] = keys.front()[i + 1]; return; }
+    if (lt >= keys.back()[0]) { for (int i = 0; i < 8; i++) out[i] = keys.back()[i + 1]; return; }
+    size_t lo = 0, hi = keys.size() - 1;
+    while (hi - lo > 1) { size_t m = (lo + hi) / 2; if (keys[m][0] <= lt) lo = m; else hi = m; }
+    double f = (lt - keys[lo][0]) / std::max(1e-9, keys[hi][0] - keys[lo][0]);
+    for (int i = 0; i < 8; i++) out[i] = keys[lo][i + 1] + (keys[hi][i + 1] - keys[lo][i + 1]) * f;
+}
+void CornerPin::setAt(double lt, const double v[8]) {
+    if (keys.empty()) { for (int i = 0; i < 8; i++) c[i] = v[i]; return; }
+    // a corner moved on a keyed (tracked) pin: shift every key by the same offset, so the tracking motion stays
+    double cur[8];
+    at(lt, cur);
+    for (auto& k : keys) for (int i = 0; i < 8; i++) k[i + 1] += v[i] - cur[i];
+    for (int i = 0; i < 8; i++) c[i] = v[i];
+}
+
 // ---------------- timeline resolution ----------------
 double Layer::env(EnvKind k, double local) const {
     bool mul = k == EnvKind::Opacity || k == EnvKind::Scale || k == EnvKind::Volume || k == EnvKind::Reveal || k == EnvKind::Shape;
@@ -689,10 +750,26 @@ Timeline Timeline::build(const Project& p) {
         const Track& tr = p.tracks[ti];
         std::vector<Layer> layers;
         for (size_t ci = 0; ci < tr.clips.size(); ci++) {
-            const Clip& c = tr.clips[ci];
-            if (c.duration <= 0) continue;
+            const Clip* cp = &tr.clips[ci];
+            if (cp->duration <= 0) continue;
+            double spanA = cp->start, spanB = cp->end();
+            if (cp->cutout && !cp->cutoutOf.empty()) {
+                // linked cut-out copy: draw the original clip (same frame, position, crop, colour) through the
+                // matte, only inside the copy's own span
+                const Clip* o = p.findClip(cp->cutoutOf);
+                if (o && o != cp && o->type == ClipType::Video && !o->cutout) {
+                    if (!tl.synth) tl.synth = std::make_shared<std::deque<Clip>>();
+                    Clip& e = tl.synth->emplace_back(*o);
+                    e.id = cp->id; e.cutout = true; e.cutoutOf = o->id; e.mute = true;
+                    e.transition = {}; e.pin = {}; e.bgFill.clear(); e.group = cp->group;
+                    spanA = std::max(cp->start, o->start); spanB = std::min(cp->end(), o->end());
+                    if (spanB - spanA < 1e-3) continue;
+                    cp = &e;
+                }
+            }
+            const Clip& c = *cp;
             Layer L; L.clip = &c; L.track = (int)ti; L.order = order++;
-            L.start = c.start; L.end = c.end();
+            L.start = spanA; L.end = spanB;
             if (c.fadeIn > 0) L.envs.push_back({EnvKind::Opacity, 0, c.fadeIn, 0, 1, Ease::Linear});
             if (c.fadeOut > 0) L.envs.push_back({EnvKind::Opacity, c.duration - c.fadeOut, c.duration, 1, 0, Ease::Linear});
             if (c.fadeIn > 0) L.envs.push_back({EnvKind::Volume, 0, c.fadeIn, 0, 1, Ease::Linear});

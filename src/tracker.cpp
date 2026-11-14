@@ -26,6 +26,7 @@ static const char* ORT_VERSION = "1.31.1";
 static const char* MODEL_URL = "https://github.com/opencv/opencv_zoo/raw/main/models/object_tracking_vittrack/object_tracking_vittrack_2023sep.onnx";
 
 static std::string trackerDir() { return exeDir() + "\\tracker"; }
+std::string modelDir() { return trackerDir(); }
 
 // ---------------- ONNX Runtime (loaded dynamically) ----------------
 struct Ort {
@@ -125,6 +126,7 @@ bool dl(const std::string& url, const std::string& dst, std::function<bool(doubl
     return MoveFileW(widen(tmp).c_str(), widen(dst).c_str()) != 0;
 }
 }  // namespace
+bool downloadFile(const std::string& url, const std::string& dst, std::function<bool(double)> fn, std::string& err) { return dl(url, dst, fn, err); }
 
 bool installTracker(const std::function<bool(double, const std::string&)>& progress, std::string& err) {
     std::string dir = trackerDir();

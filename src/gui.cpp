@@ -4,6 +4,8 @@
 #include "audio.hpp"
 #include "subtitles.hpp"
 #include "tracker.hpp"
+#include "matting.hpp"
+#include "planar.hpp"
 #include "stabilize.hpp"
 #include "transcode.hpp"
 #include "beats.hpp"
@@ -255,7 +257,7 @@ struct App {
     std::function<void()> jobDone;  // runs on the UI thread when the modal background job finishes
     // timeline interaction
     struct Drag {
-        int mode = 0;  // 1 move, 2 trimL, 3 trimR, 4 scrub, 5 media-drop, 6 preview-move, 7 preview-scale, 10 effect-area move, 11 effect-area size
+        int mode = 0;  // 1 move, 2 trimL, 3 trimR, 4 scrub, 5 media-drop, 6 preview-move, 7 preview-scale, 10 effect-area move, 11 effect-area size, 12 pin corner
         std::string id; double t0 = 0, origStart = 0, origIn = 0, origDur = 0; int mx = 0, my = 0;
         int targetRow = -1; bool newTrack = false; double ghostStart = 0; bool moved = false;
         std::string mediaPath; double ox = 0, oy = 0, oscale = 1, odist = 1;
@@ -263,6 +265,7 @@ struct App {
         Clip orig;  // clip at mouse-down (trims are computed from it)
     } drag;
     std::string editClipId;  // text clip currently bound to the edit box
+    int lastPreviewW = 0, lastPreviewH = 0;  // preview picture size (A.boxes are in these pixels)
     // CapCut-style shell
     bool home = false;               // start screen
     std::string rightTab;            // active properties tab
@@ -1567,6 +1570,38 @@ static void normalizeAsync(const std::string& id) {
 }
 
 // ======================= export =======================
+// The frame under the playhead as a PNG at the project resolution (same renderer as the export).
+static void saveFrameImage() {
+    stopPlayback();
+    double t = A.playhead;
+    std::wstring base = W(fileName(A.proj.path));
+    size_t dot = base.rfind(L'.'); if (dot != std::wstring::npos) base = base.substr(0, dot);
+    if (base.empty()) base = L"кадр";
+    int ms = (int)std::lround(t * 1000);
+    wchar_t tb[64];
+    swprintf(tb, 64, L"-кадр-%02d-%02d.%03d", ms / 60000, ms / 1000 % 60, ms % 1000);
+    wchar_t buf[MAX_PATH];
+    wcsncpy(buf, (base + tb + L".png").c_str(), MAX_PATH - 1);
+    buf[MAX_PATH - 1] = 0;
+    std::wstring filter = std::wstring(L"PNG") + std::wstring(1, L'\0') + L"*.png" + std::wstring(2, L'\0');
+    OPENFILENAMEW of{sizeof(of)};
+    of.hwndOwner = A.hwnd; of.lpstrFilter = filter.c_str(); of.lpstrFile = buf; of.nMaxFile = MAX_PATH;
+    of.lpstrDefExt = L"png"; of.Flags = OFN_OVERWRITEPROMPT;
+    if (!GetSaveFileNameW(&of)) return;
+    HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+    auto sn = getSnap();
+    int pw = A.proj.settings.width, ph = A.proj.settings.height;
+    bool ok = false;
+    if (sn) {
+        Renderer r(pw, ph);
+        Frame f;
+        r.render(sn->p, sn->tl, std::min(t, std::max(0.0, sn->tl.duration - 1e-3)), f, pw, ph);
+        ok = f.valid() && savePNG(narrow(buf), f);
+    }
+    SetCursor(old);
+    toast(ok ? L"Кадр сохранён: " + W(fileName(narrow(buf))) : L"Не удалось сохранить кадр", !ok);
+}
+
 static void startExport(const std::string& soloClip = "") {
     bool audioOnly = !soloClip.empty() || A.exFormat == "audio";
     std::wstring ext = W(audioOnly ? A.exAudioFmt : A.exFormat);
@@ -2199,6 +2234,39 @@ static void startTracking(const std::string& clipId, const std::string& addTo, c
         std::lock_guard<std::mutex> lk(A.trkMx); A.trkError = err == "cancelled" ? "Отменено" : err;
     });
 }
+// ---- "on the floor": planar tracking, cut-out of the character ----
+static void startFloorTrack(const std::string& pinId) {
+    auto work = std::make_shared<Project>(A.proj);
+    double at = A.playhead;
+    A.trkInstall = false; A.jobTitle = L"Привязка к полу";
+    trkRun([work, pinId, at] {
+        std::string err;
+        A.trkOk = pinFollowVideo(*work, pinId, "", at, trkProgress, err);
+        if (A.trkOk) { A.trkResult = work; A.trkResultId.clear(); }
+        std::lock_guard<std::mutex> lk(A.trkMx); A.trkError = err == "отменено" ? "Отменено" : err;
+    });
+}
+// occluderOf: empty = make `id` itself a cut-out; else put a cut-out copy of the video under `id` above it
+static void startCutout(const std::string& id, bool occluder) {
+    auto work = std::make_shared<Project>(A.proj);
+    A.trkInstall = false; A.jobTitle = occluder ? L"Персонаж поверх картинки" : L"Вырезание персонажа";
+    trkRun([work, id, occluder] {
+        std::string err, cid = id;
+        A.trkOk = false;
+        if (!mattingAvailable() && !installMatting(trkProgress, err)) { std::lock_guard<std::mutex> lk(A.trkMx); A.trkError = err; return; }
+        if (occluder && !makeOccluder(*work, id, "", cid, err)) { std::lock_guard<std::mutex> lk(A.trkMx); A.trkError = err; return; }
+        Clip* c = work->findClip(cid);
+        if (!c) return;
+        c->cutout = true;
+        double s0, s1;
+        std::string media;
+        if (!cutoutSourceRange(*work, *c, s0, s1, &media)) { std::lock_guard<std::mutex> lk(A.trkMx); A.trkError = "копия не пересекается с исходным клипом"; return; }
+        A.trkOk = analyzeMatte(media, s0, s1, trkProgress, err);
+        if (A.trkOk) { A.trkResult = work; A.trkResultId.clear(); if (occluder) A.selId = cid; }
+        std::lock_guard<std::mutex> lk(A.trkMx); A.trkError = err == "отменено" ? "Отменено" : err;
+    });
+}
+
 static void beginTrackSelect(const std::string& clipId, const std::string& addTo) {
     if (!trackerAvailable()) { startTrackerInstall(); return; }
     stopPlayback();
@@ -2450,6 +2518,50 @@ static void drawEffectArea(const RECT& pr, const RECT& prv) {
     }
 }
 
+// Corner pin of the selected clip: quad outline + 4 draggable corners.
+static void drawPinHandles(const RECT& pr, const RECT& prv) {
+    A.lastPreviewW = pr.right - pr.left; A.lastPreviewH = pr.bottom - pr.top;
+    Clip* sc = sel();
+    if (!sc || !sc->pin.on || A.playing || A.trkSelect) return;
+    if (A.playhead < sc->start || A.playhead >= sc->end()) return;
+    int pw = pr.right - pr.left, ph = pr.bottom - pr.top;
+    double q[8];
+    sc->pin.at(localT(*sc), q);
+    POINT pts[5];
+    for (int i = 0; i < 4; i++) pts[i] = {pr.left + (LONG)std::lround(q[i * 2] * pw), pr.top + (LONG)std::lround(q[i * 2 + 1] * ph)};
+    pts[4] = pts[0];
+    A.g.push(pr);
+    for (int pass = 0; pass < 2; pass++) {
+        HPEN pen = CreatePen(PS_SOLID, pass ? std::max(1, S(1.5f)) : std::max(3, S(3.5f)), cref(pass ? C::accentHi : 0x000000));
+        HGDIOBJ op = SelectObject(A.g.dc, pen);
+        Polyline(A.g.dc, pts, 5);
+        SelectObject(A.g.dc, op); DeleteObject(pen);
+    }
+    for (int i = 0; i < 4; i++) {
+        A.g.round({pts[i].x - S(8), pts[i].y - S(8), pts[i].x + S(8), pts[i].y + S(8)}, (float)S(8), 0x000000, 0.5f);
+        A.g.round({pts[i].x - S(6), pts[i].y - S(6), pts[i].x + S(6), pts[i].y + S(6)}, (float)S(6), i == 0 ? C::accentHi : 0xffffff);
+    }
+    A.g.pop();
+    std::string id = sc->id;
+    static const wchar_t* names[4] = {L"Левый верхний угол", L"Правый верхний угол", L"Правый нижний угол", L"Левый нижний угол"};
+    for (int i = 0; i < 4; i++) {
+        RECT hr{pts[i].x - S(11), pts[i].y - S(11), pts[i].x + S(11), pts[i].y + S(11)}, q2;
+        IntersectRect(&q2, &hr, &prv);
+        addHit(RCenter, q2, hid("pin" + std::to_string(i)), [id, i, pr, pw, ph](const MouseEv& e) {
+            Clip* c = A.proj.findClip(id); if (!c) return;
+            if (e.type == EvDown) { A.drag = {}; A.drag.mode = 12; A.drag.id = id; A.drag.targetRow = i; }
+            else if (e.type == EvDrag && A.drag.mode == 12) {
+                double lt = localT(*c), v[8];
+                c->pin.at(lt, v);
+                v[i * 2] = std::clamp((double)(e.x - pr.left) / pw, -1.0, 2.0);
+                v[i * 2 + 1] = std::clamp((double)(e.y - pr.top) / ph, -1.0, 2.0);
+                c->pin.setAt(lt, v);
+                changed((1 << RRight) | (1 << RCenter));
+            } else if (e.type == EvUp && A.drag.mode == 12) { A.drag = {}; commit(); }
+        }, LoadCursor(nullptr, IDC_CROSS), std::wstring(names[i]) + L": тяните, чтобы уложить картинку в перспективу");
+    }
+}
+
 static void drawCenter() {
     RECT c = card(RCenter);
     if (A.fullPreview) A.g.fill(A.rc[RCenter], 0x000000);
@@ -2493,7 +2605,7 @@ static void drawCenter() {
     }
     // selection box on canvas
     Clip* sc = sel();
-    if (sc && isVisual(sc->type) && !A.playing) {
+    if (sc && isVisual(sc->type) && !A.playing && !sc->pin.on) {
         auto it = A.boxes.find(sc->id);
         if (it != A.boxes.end() && A.playhead >= sc->start && A.playhead < sc->end()) {
             const auto& b = it->second;
@@ -2606,7 +2718,7 @@ static void drawCenter() {
             if (A.playing) stopPlayback();
             A.drag = {};
             Clip* s0 = sel();
-            if (s0 && A.boxes.count(s0->id)) {
+            if (s0 && !s0->pin.on && A.boxes.count(s0->id)) {
                 auto& b = A.boxes[s0->id];
                 double lx, ly;
                 boxContains(b, px, py, &lx, &ly);
@@ -2621,6 +2733,7 @@ static void drawCenter() {
             for (auto it = sn->tl.visual.rbegin(); it != sn->tl.visual.rend(); ++it) {
                 auto bi = A.boxes.find(it->clip->id);
                 if (bi == A.boxes.end() || A.playhead < it->start || A.playhead >= it->end) continue;
+                if (it->clip->cutout) continue;  // a cut-out copy covers the frame but shows only the character
                 if (boxContains(bi->second, px, py)) { c = A.proj.findClip(it->clip->id); break; }
             }
             if (!c) { A.selId.clear(); invalidate(0xFF); return; }
@@ -2628,6 +2741,7 @@ static void drawCenter() {
             double lt = localT(*c);
             A.drag.mode = 6; A.drag.id = c->id; A.drag.mx = e.x; A.drag.my = e.y;
             A.drag.ox = c->x.at(lt); A.drag.oy = c->y.at(lt);
+            A.drag.orig = *c;
             if (!c->followTrack.empty()) {  // attached clip: drag edits the offset from the object
                 A.drag.ox = c->followDx; A.drag.oy = c->followDy; A.drag.odist = 0;
                 if (const ObjTrack* ot = A.proj.findObjTrack(c->followTrack)) {
@@ -2640,7 +2754,13 @@ static void drawCenter() {
             c = A.proj.findClip(A.drag.id);
             if (!c) return;
             double lt = localT(*c);
-            if (A.drag.mode == 6) {
+            if (A.drag.mode == 6 && c->pin.on) {  // perspective: move all four corners
+                double q[8];
+                A.drag.orig.pin.at(lt, q);
+                double dx = (double)(e.x - A.drag.mx) / (pr.right - pr.left), dy = (double)(e.y - A.drag.my) / (pr.bottom - pr.top);
+                for (int i = 0; i < 4; i++) { q[i * 2] += dx; q[i * 2 + 1] += dy; }
+                c->pin.setAt(lt, q);
+            } else if (A.drag.mode == 6) {
                 if (!c->followTrack.empty()) {
                     double k = (double)(pr.right - pr.left) / A.proj.settings.width;
                     double sz = std::max(1.0, A.drag.odist);
@@ -2665,6 +2785,7 @@ static void drawCenter() {
         }
     }, LoadCursor(nullptr, IDC_SIZEALL), L"Щёлкните по объекту, чтобы выделить. Тяните — переместить, за угол — масштаб");
     drawEffectArea(pr, prv);
+    drawPinHandles(pr, prv);
 
     A.g.pop();  // viewport clip
     // view controls: safe zones, zoom, fullscreen (title row; in fullscreen: the transport bar)
@@ -2962,6 +3083,106 @@ static void drawRight() {
             }
             animSlider(L"Поворот", &Clip::rotation, -180, 180, 3, 0);
             animSlider(L"Непрозрачность", &Clip::opacity, 0, 1, 1, 1);
+            if (cl->type != ClipType::Color && !cl->cutout && section(R, x, y, w, L"Перспектива (на пол)", "persp", false, cl->pin.on)) {
+                std::string pid = cl->id;
+                toggle(R, {x, y, x + w, y + S(30)}, L"Уложить по 4 углам", cl->pin.on, [pid](bool v) {
+                    Clip* c = A.proj.findClip(pid); if (!c) return;
+                    if (v && !c->pin.on) {
+                        // start from where the clip is now (no jump), else a floor-like trapezoid
+                        double q[8] = {0.3, 0.55, 0.7, 0.55, 0.85, 0.85, 0.15, 0.85};
+                        auto sn = getSnap();
+                        for (auto& L : sn->tl.visual) if (L.clip->id == pid && A.playhead >= L.start && A.playhead < L.end) {
+                            LayerState s = Timeline::eval(L, A.playhead);
+                            double dw, dh;
+                            if (layerDisplaySize(L, s.scale, dw, dh)) {
+                                double uu[4] = {c->cropL, 1 - c->cropR, 1 - c->cropR, c->cropL}, vv[4] = {c->cropT, c->cropT, 1 - c->cropB, 1 - c->cropB};
+                                for (int i = 0; i < 4; i++) { double X, Y; sourceToCanvas(L, s, uu[i], vv[i], X, Y); q[i * 2] = X / A.proj.settings.width; q[i * 2 + 1] = Y / A.proj.settings.height; }
+                            } else if (A.boxes.count(pid) && A.lastPreviewW > 0) {
+                                auto& b = A.boxes[pid];
+                                double l = (b.cx - b.w / 2) / A.lastPreviewW, r = (b.cx + b.w / 2) / A.lastPreviewW, t = (b.cy - b.h / 2) / A.lastPreviewH, bt = (b.cy + b.h / 2) / A.lastPreviewH;
+                                double qq[8] = {l, t, r, t, r, bt, l, bt};
+                                std::copy(qq, qq + 8, q);
+                            }
+                        }
+                        std::copy(q, q + 8, c->pin.c);
+                        c->pin.keys.clear();
+                    }
+                    c->pin.on = v;
+                    commit();
+                });
+                y += S(36);
+                if (cl->pin.on) {
+                    button(R, {x, y, x + w, y + S(32)}, L"Положить на пол", L"", 0, [pid] {
+                        Clip* c = A.proj.findClip(pid); if (!c) return;
+                        // tilt back: the top edge moves down and gets narrower
+                        double lt = localT(*c), q[8];
+                        c->pin.at(lt, q);
+                        double h = ((q[7] - q[1]) + (q[5] - q[3])) / 2, cx = (q[0] + q[2]) / 2;
+                        for (int i : {0, 1}) { q[i * 2] = cx + (q[i * 2] - cx) * 0.7; q[i * 2 + 1] += h * 0.45; }
+                        c->pin.setAt(lt, q);
+                        commit();
+                    }, "pinfloor", L"Наклоняет картинку «от зрителя». Дальше подгоните углы мышью по линиям пола в плеере");
+                    y += S(40);
+                    slider(R, {x, y, x + w, y + S(40)}, L"Размытие вдали", cl->pin.depthBlur, 0, 1, 1, 0, [C2, liveOrCommit](double v, bool f) { if (Clip* c = C2()) { c->pin.depthBlur = v; liveOrCommit(f); } });
+                    y += S(46);
+                    const Clip* under = videoUnder(A.proj, *cl, std::clamp(A.playhead, cl->start, cl->end() - 1e-3));
+                    if (under) {
+                        if (cl->pin.keys.empty()) {
+                            button(R, {x, y, x + w, y + S(34)}, L"Приклеить к полу (трекинг)", L"\uE7C9", 1, [pid] { stopPlayback(); startFloorTrack(pid); }, "pintrack",
+                                   L"Картинка поедет вместе с полом, когда камера двигается. Сначала уложите углы на пол в этом кадре");
+                            y += S(44);
+                        } else {
+                            hint(x, y, w, L"Приклеено к полу: углы следуют за камерой. Перетаскивание углов сдвигает всю дорожку движения.", 34);
+                            int bw = (w - S(8)) / 2;
+                            button(R, {x, y, x + bw, y + S(30)}, L"Пересчитать", L"", 0, [pid] { stopPlayback(); startFloorTrack(pid); }, "pinretrack", L"Снова отследить от текущего кадра");
+                            button(R, {x + bw + S(8), y, x + w, y + S(30)}, L"Отклеить", I::close, 0, [pid] {
+                                Clip* c = A.proj.findClip(pid); if (!c) return;
+                                double q[8]; c->pin.at(localT(*c), q);
+                                c->pin.keys.clear(); std::copy(q, q + 8, c->pin.c);
+                                commit();
+                            }, "pinuntrack");
+                            y += S(40);
+                        }
+                        bool hasOcc = false;
+                        int ti = -1; A.proj.findClip(cl->id, &ti);
+                        if (ti >= 0 && ti + 1 < (int)A.proj.tracks.size())
+                            for (auto& o : A.proj.tracks[ti + 1].clips) if (o.cutout && o.src == under->src) hasOcc = true;
+                        if (!hasOcc) {
+                            button(R, {x, y, x + w, y + S(34)}, L"Персонаж поверх картинки", L"\uE77B", 1, [pid] { stopPlayback(); startCutout(pid, true); }, "pinocc",
+                                   L"Нейросеть вырезает персонажа из видео и кладёт его копию над картинкой — он проходит перед ней. Первый раз скачивается модель ~100 МБ");
+                            y += S(44);
+                        }
+                    }
+                    hint(x, y, w, L"Тяните углы в плеере, чтобы совместить картинку с полом. Режим наложения «Умножение» или «Перекрытие» оставит видимой текстуру пола.", 50);
+                }
+            }
+            if (cl->type == ClipType::Video && section(R, x, y, w, L"Вырезать персонажа", "cutout", false, cl->cutout)) {
+                std::string vid = cl->id;
+                toggle(R, {x, y, x + w, y + S(30)}, L"Только персонаж (без фона)", cl->cutout, [vid](bool v) {
+                    Clip* c = A.proj.findClip(vid); if (!c) return;
+                    if (!v) { c->cutout = false; commit(); return; }
+                    double s0, s1;
+                    std::string media;
+                    cutoutSourceRange(A.proj, *c, s0, s1, &media);
+                    auto mi = loadMatte(media);
+                    if (mi && mi->coverage(s0, s1) > 0.98) { c->cutout = true; commit(); return; }
+                    stopPlayback();
+                    startCutout(vid, false);
+                });
+                y += S(36);
+                if (cl->cutout) {
+                    double s0 = 0, s1 = 0;
+                    std::string media;
+                    bool overlap = cutoutSourceRange(A.proj, *cl, s0, s1, &media);
+                    auto mi = overlap ? loadMatte(media) : nullptr;
+                    if (overlap && (!mi || mi->coverage(s0, s1) < 0.98)) {
+                        hint(x, y, w, L"Часть клипа не проанализирована (клип удлинили или сдвинули) — там персонаж не виден.", 34);
+                        button(R, {x, y, x + w, y + S(30)}, L"Досчитать", L"", 0, [vid] { stopPlayback(); startCutout(vid, false); }, "cutagain");
+                        y += S(40);
+                    }
+                }
+                hint(x, y, w, L"Нейросеть оставляет только человека/персонажа. Положите такую копию видео над картинкой — персонаж пройдёт перед ней.", 34);
+            }
             if (cl->type == ClipType::Video || cl->type == ClipType::Image) {
                 sectionTitle(x, y, w, L"Заполнение кадра");
                 y += chips(R, x, y, w, {{"contain", L"Вписать"}, {"cover", L"Заполнить"}, {"stretch", L"Растянуть"}}, cl->fit,
@@ -3546,11 +3767,23 @@ static void drawTimelineContent() {
     ib(L"\uE7C1", "mrk", L"Маркер в позиции курсора (M). Повторно — удалить", [] { toggleMarker(); });
     sep();
     {
-        int bw = A.g.textW(L"Привязка", A.fUI) + S(22);
-        button(RTimeline, {x, ty + S(2), x + bw, ty + bs - S(2)}, L"Привязка", nullptr, A.snapping ? 3 : 0, [] { A.snapping = !A.snapping; invalidate(1 << RTimeline); }, "snap",
-               A.snapping ? L"Клипы прилипают к краям соседних клипов и курсору. Нажмите, чтобы выключить" : L"Привязка выключена. Нажмите, чтобы клипы прилипали к краям");
-        x += bw + S(4);
+        // snapping: a magnet (drawn: the icon font has none), highlighted while on
+        RECT br{x, ty, x + bs, ty + bs};
+        button(RTimeline, br, L"", L"", A.snapping ? 3 : 2, [] { A.snapping = !A.snapping; invalidate(1 << RTimeline); }, "snap",
+               A.snapping ? L"Привязка включена: клипы прилипают к краям соседних клипов и курсору. Нажмите, чтобы выключить"
+                          : L"Привязка выключена. Нажмите, чтобы клипы прилипали к краям");
+        int cx = (br.left + br.right) / 2, cy = (br.top + br.bottom) / 2 + S(2);
+        int r = S(6), wpx = std::max(2, S(3));
+        uint32_t col = A.snapping ? C::accentHi : C::text;
+        A.g.push({cx - r - S(3), cy - r + S(1), cx + r + S(3), cy + r + S(3)});
+        A.g.round({cx - r, cy - r - S(10), cx + r, cy + r}, (float)r, col, 1, (float)wpx);
+        A.g.pop();
+        // pole tips
+        A.g.fill({cx - r - wpx / 2, cy - r - S(3), cx - r + wpx - wpx / 2, cy - r + S(1)}, A.snapping ? 0xffffff : C::text2);
+        A.g.fill({cx + r - wpx + wpx / 2, cy - r - S(3), cx + r + wpx / 2, cy - r + S(1)}, A.snapping ? 0xffffff : C::text2);
+        x += bs + S(4);
     }
+    ib(L"\uE722", "shot", L"Сохранить текущий кадр как картинку (PNG, в разрешении проекта)", [] { saveFrameImage(); });
     // zoom slider on the right
     int rx = c.right - S(10);
     button(RTimeline, {rx - bs, ty, rx, ty + bs}, L"", I::fit, 2, [] {

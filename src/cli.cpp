@@ -7,6 +7,8 @@
 #include "stabilize.hpp"
 #include "transcode.hpp"
 #include "beats.hpp"
+#include "matting.hpp"
+#include "planar.hpp"
 #include <windows.h>
 #include <shellapi.h>
 #include <shlwapi.h>
@@ -53,6 +55,14 @@ EDITING EXTRAS (also as clip JSON fields / ops, see `vedit schema`)
 AUDIO (clip fields: denoise 0..1, gain_db, duck, duck_db, voice_fx; see `vedit schema`)
   vedit loudness <media...>                    integrated loudness (LUFS, EBU R128)
   vedit normalize <p> [clipId|all] [--target -14]   set gain_db so clips hit the target loudness
+ON THE FLOOR (perspective + character in front; first run of cutout: vedit setup-cutout, ~100 MB model)
+  vedit pin    <p> <clip> x0,y0 x1,y1 x2,y2 x3,y3 [--blur 0.3] | --off   corner pin: corners TL TR BR BL as canvas
+                                    fractions; the picture/text lies in that quad (e.g. on the floor)
+  vedit floor  <p> <clip> [--video id] [--at s]   pinned clip sticks to the floor of the video under it (planar
+                                    tracking of the quad over the clips' overlap; writes corner_pin keys)
+  vedit cutout <p> <videoClip> [--off]          keep only the person/character of a video clip (AI matte)
+  vedit occlude <p> <clip> [--by videoClip]     the character walks in front of <clip>: adds a muted cut-out copy
+                                    of the video under it on a new track above it and analyses it
 TRACKING (VitTrack + re-detection + bidirectional anchors; first run: vedit setup-tracker)
   vedit track  <p> <videoClip> --at <s> --box x,y,w,h [--tracker objN]   track object (box in canvas px at time s);
                                     repeat with --tracker objN at another time to add a correction anchor
@@ -300,6 +310,13 @@ int main(int argc, char** argv) {
         bool ok = installTracker([&](double f, const std::string& s) { int pc = (int)(f * 100); if (pc != last && pc % 5 == 0) { fprintf(stderr, "%3d%%  %s\n", pc, s.c_str()); last = pc; } return true; }, err);
         if (!ok) return fail(err);
         printf("ok: tracker installed in %s\\tracker\n", exeDir().c_str());
+        return 0;
+    }
+    if (cmd == "setup-cutout") {
+        int last = -1;
+        bool ok = installMatting([&](double f, const std::string& s) { int pc = (int)(f * 100); if (pc != last && pc % 5 == 0) { fprintf(stderr, "%3d%%  %s\n", pc, s.c_str()); last = pc; } return true; }, err);
+        if (!ok) return fail(err);
+        printf("ok: cut-out model installed in %s\\tracker\n", exeDir().c_str());
         return 0;
     }
     if (cmd == "transcribe") {
@@ -622,6 +639,64 @@ int main(int argc, char** argv) {
         c = p.findClip(a.pos[1]);
         c->stabData = data; c->stabStrength = st;
         printf("stabilised %s (%zu frames analysed, strength %s)\n", c->id.c_str(), data.size(), fmtNum(st).c_str());
+        return saveP(p);
+    }
+    if (cmd == "pin") {
+        if (!need(2, "pin <project> <clip> x0,y0 x1,y1 x2,y2 x3,y3 [--blur 0.3] | --off   (TL TR BR BL, canvas fractions)")) return 2;
+        if (!loadPDecode(a.pos[0], p)) return 1;
+        Clip* c = p.findClip(a.pos[1]);
+        if (!c || !isVisual(c->type) || c->type == ClipType::Effect) return fail("not a picture clip");
+        if (a.has("--off")) { c->pin.on = false; c->pin.keys.clear(); printf("corner pin off\n"); return saveP(p); }
+        if (a.pos.size() >= 6) {
+            for (int i = 0; i < 4; i++) if (sscanf(a.pos[2 + i].c_str(), "%lf,%lf", &c->pin.c[i * 2], &c->pin.c[i * 2 + 1]) != 2) return fail("corner " + std::to_string(i + 1) + ": expected x,y");
+            c->pin.keys.clear();
+        } else if (!c->pin.on) return fail("give 4 corners: x0,y0 x1,y1 x2,y2 x3,y3 (TL TR BR BL)");
+        c->pin.on = true;
+        if (a.has("--blur")) c->pin.depthBlur = std::clamp(a.num("--blur", 0), 0.0, 1.0);
+        printf("corner pin on %s\n", c->id.c_str());
+        return saveP(p);
+    }
+    if (cmd == "floor") {
+        if (!need(2, "floor <project> <pinnedClip> [--video id] [--at s]")) return 2;
+        if (!loadPDecode(a.pos[0], p)) return 1;
+        Clip* c = p.findClip(a.pos[1]);
+        if (!c) return fail("no clip " + a.pos[1]);
+        double at = a.num("--at", c->start + std::min(0.1, c->duration / 2));
+        double t0 = nowSec();
+        bool ok = pinFollowVideo(p, c->id, a.flag("--video"), at, [&](double f, const std::string& s) { fprintf(stderr, "\r%3d%% %s   ", (int)(f * 100), s.c_str()); return true; }, err);
+        fprintf(stderr, "\n");
+        if (!ok) return fail(err);
+        printf("%s sticks to the floor: %zu keys, %.1fs\n", a.pos[1].c_str(), p.findClip(a.pos[1])->pin.keys.size(), nowSec() - t0);
+        return saveP(p);
+    }
+    if (cmd == "cutout" || cmd == "occlude") {
+        bool occ = cmd == "occlude";
+        if (!need(2, occ ? "occlude <project> <clip> [--by videoClip]" : "cutout <project> <videoClip> [--off]")) return 2;
+        if (!loadPDecode(a.pos[0], p)) return 1;
+        std::string id = a.pos[1];
+        if (occ) {
+            std::string nid;
+            if (!makeOccluder(p, id, a.flag("--by"), nid, err)) return fail(err);
+            printf("added %s: cut-out copy of the video above %s\n", nid.c_str(), id.c_str());
+            id = nid;
+        }
+        Clip* c = p.findClip(id);
+        if (!c || c->type != ClipType::Video) return fail("not a video clip");
+        if (a.has("--off")) { c->cutout = false; printf("cutout off\n"); return saveP(p); }
+        if (!mattingAvailable()) {
+            fprintf(stderr, "downloading the cut-out model (~100 MB) ...\n");
+            if (!installMatting([&](double f, const std::string& s) { fprintf(stderr, "\r%3d%% %s   ", (int)(f * 100), s.c_str()); return true; }, err)) return fail(err);
+            fprintf(stderr, "\n");
+        }
+        c->cutout = true;
+        double s0, s1;
+        std::string media;
+        if (!cutoutSourceRange(p, *c, s0, s1, &media)) return fail("the copy and its original clip do not overlap in time");
+        double t0 = nowSec();
+        bool ok = analyzeMatte(media, s0, s1, [&](double f, const std::string& s) { fprintf(stderr, "\r%3d%% %s   ", (int)(f * 100), s.c_str()); return true; }, err);
+        fprintf(stderr, "\n");
+        if (!ok) return fail(err);
+        printf("cut-out of %s ready (%.1fs)\n", id.c_str(), nowSec() - t0);
         return saveP(p);
     }
     if (cmd == "attach") {

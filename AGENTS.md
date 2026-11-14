@@ -58,6 +58,22 @@ and shape clips, markers) are listed in `vedit schema` under "Editing & picture 
 JSON: project `"trackers":[{"id","clip","anchors","points"}]`; clip `"camera":{"tracker","zoom","smooth","inside"}`
 and `"follow":{"tracker","dx","dy","scale","ref"}`. Positions are computed live, so moving or trimming clips keeps them in sync.
 
+## On the floor (perspective + character in front)
+
+A sticker / subscribe card / text lying on the floor of gameplay footage, with the character walking over it:
+
+```
+vedit pin     p.json card 0.38,0.60 0.62,0.60 0.85,0.90 0.15,0.90 --blur 0.3   # corners TL TR BR BL (canvas fractions)
+vedit frame   p.json 2 look.png                     # check the corners against the floor lines, adjust
+vedit floor   p.json card                           # moving camera: planar tracking, writes corner_pin keys
+vedit occlude p.json card                           # cut-out copy of the video above the card (AI, ~0.1 s/frame)
+```
+
+`occlude` downloads the matting model once (~100 MB, or `vedit setup-cutout`). The copy (`"cutout": true`,
+`"cutout_of": "<video>"`) follows the original clip's position/crop/colour automatically; if the video is moved
+in time, run `vedit cutout p.json <copy>` again to analyse the new range. `blend: multiply` keeps the floor
+texture visible through a dark card.
+
 ## Key rules
 
 - Times are seconds. `start` = timeline position, `in` = source in-point, `duration` = timeline length,

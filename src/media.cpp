@@ -73,6 +73,7 @@ static std::string cacheDir() {
 }
 std::string compatPath(const std::string& src) { return cacheDir() + "\\" + cacheKey(src) + "_full.mp4"; }
 std::string proxyPath(const std::string& src) { return cacheDir() + "\\" + cacheKey(src) + "_proxy.mp4"; }
+std::string derivedPath(const std::string& src, const std::string& suffix) { return cacheDir() + "\\" + cacheKey(src) + suffix; }
 static std::atomic<bool> gProxies{true};
 void setProxiesEnabled(bool on) { gProxies = on; }
 bool proxiesEnabled() { return gProxies; }

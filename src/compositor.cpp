@@ -1,4 +1,5 @@
 #include "compositor.hpp"
+#include "matting.hpp"
 #include <windows.h>
 #include <mutex>
 #include <condition_variable>
@@ -80,6 +81,9 @@ struct Renderer::Source {
     double lastUse = 0;
     std::map<int64_t, Frame> rev;  // reverse-playback chunk
     Frame sharp, bgSmall;          // per-frame scratch (sharpen, blurred background)
+    std::shared_ptr<const MatteIndex> matte;  // cut-out matte and the decoded frame
+    std::vector<uint8_t> matteBuf;
+    int matteIdx = -1;
 };
 
 Renderer::Renderer(int w, int h, int threads) : maxW(w), maxH(h), pool(threads) {}
@@ -545,6 +549,14 @@ struct Blit {
     float opacity;
     const Pipe* P;
     int shape = 0; float shapeP = 1;  // transition reveal shape (layer coordinates)
+    // corner pin: hi maps an output pixel to layer uv (projective); mips = 1/2, 1/4... of src for minification
+    bool persp = false;
+    double hi[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    const std::vector<Frame>* mips = nullptr;
+    float depthK = 0, lodRef = 0;  // depth blur: extra levels = depthK * (lod - lod at the nearest corner)
+    // cut-out matte (alpha 0..255 over the whole source frame)
+    const uint8_t* matte = nullptr;
+    int mw = 0, mh = 0;
 };
 
 static inline void sampleBilinear(const Frame& f, float x, float y, float out[4]) {
@@ -635,6 +647,66 @@ static inline void colorPixel(const Pipe& P, float& r, float& g, float& bb, floa
     }
 }
 
+// trilinear sample: level 0 = the frame itself, then the mip chain
+static inline void sampleLod(const Frame& S, const std::vector<Frame>& mips, float su, float sv, float lod, float out[4]) {
+    int nl = (int)mips.size();
+    lod = std::min(lod, (float)nl);
+    int l0 = (int)lod; float f = lod - l0;
+    const Frame& A0 = l0 == 0 ? S : mips[l0 - 1];
+    sampleBilinear(A0, su * A0.w - 0.5f, sv * A0.h - 0.5f, out);
+    if (f > 0.01f && l0 < nl) {
+        const Frame& A1 = mips[l0];
+        float o2[4];
+        sampleBilinear(A1, su * A1.w - 0.5f, sv * A1.h - 0.5f, o2);
+        for (int c = 0; c < 4; c++) out[c] += (o2[c] - out[c]) * f;
+    }
+}
+static void buildMips(const Frame& S, std::vector<Frame>& mips) {
+    int n = 0;
+    for (int w = S.w, h = S.h; std::min(w, h) >= 8 && n < 8; w = (w + 1) / 2, h = (h + 1) / 2) n++;
+    mips.resize(std::max(0, n - 1));
+    const Frame* prev = &S;
+    for (auto& m : mips) {
+        m.w = std::max(1, prev->w / 2); m.h = std::max(1, prev->h / 2);
+        m.px.resize((size_t)m.w * m.h);
+        for (int y = 0; y < m.h; y++) {
+            const uint32_t* r0 = prev->px.data() + (size_t)std::min(prev->h - 1, y * 2) * prev->w;
+            const uint32_t* r1 = prev->px.data() + (size_t)std::min(prev->h - 1, y * 2 + 1) * prev->w;
+            for (int x = 0; x < m.w; x++) {
+                int xa = std::min(prev->w - 1, x * 2), xb = std::min(prev->w - 1, x * 2 + 1);
+                uint32_t a = r0[xa], b = r0[xb], c = r1[xa], d = r1[xb], o = 0;
+                for (int s = 0; s < 32; s += 8) o |= ((((a >> s) & 255) + ((b >> s) & 255) + ((c >> s) & 255) + ((d >> s) & 255) + 2) >> 2) << s;
+                m.px[(size_t)y * m.w + x] = o;
+            }
+        }
+        prev = &m;
+    }
+}
+
+// Projective map of the unit square (0,0)(1,0)(1,1)(0,1) onto quad P (Heckbert), returned inverted:
+// output pixel -> layer uv. False for degenerate / self-intersecting quads.
+static bool pinHomography(const double P[8], double hi[9]) {
+    double x0 = P[0], y0 = P[1], x1 = P[2], y1 = P[3], x2 = P[4], y2 = P[5], x3 = P[6], y3 = P[7];
+    double dx1 = x1 - x2, dx2 = x3 - x2, dx3 = x0 - x1 + x2 - x3, dy1 = y1 - y2, dy2 = y3 - y2, dy3 = y0 - y1 + y2 - y3;
+    double den = dx1 * dy2 - dx2 * dy1;
+    if (std::fabs(den) < 1e-9) return false;
+    double g = (dx3 * dy2 - dx2 * dy3) / den, h = (dx1 * dy3 - dx3 * dy1) / den;
+    double m[9] = {x1 - x0 + g * x1, x3 - x0 + h * x3, x0, y1 - y0 + g * y1, y3 - y0 + h * y3, y0, g, h, 1};
+    // the quad must be convex with w > 0 inside: check the centre and the corners map consistently
+    double inv[9] = {m[4] * m[8] - m[5] * m[7], m[2] * m[7] - m[1] * m[8], m[1] * m[5] - m[2] * m[4],
+                     m[5] * m[6] - m[3] * m[8], m[0] * m[8] - m[2] * m[6], m[2] * m[3] - m[0] * m[5],
+                     m[3] * m[7] - m[4] * m[6], m[1] * m[6] - m[0] * m[7], m[0] * m[4] - m[1] * m[3]};
+    double det = m[0] * inv[0] + m[1] * inv[3] + m[2] * inv[6];
+    if (std::fabs(det) < 1e-12) return false;
+    for (int i = 0; i < 9; i++) hi[i] = inv[i] / det;
+    // sign: w must be positive at the quad centre (else flip the whole matrix — same map)
+    double cx = (x0 + x1 + x2 + x3) / 4, cy = (y0 + y1 + y2 + y3) / 4;
+    if (hi[6] * cx + hi[7] * cy + hi[8] < 0) for (int i = 0; i < 9; i++) hi[i] = -hi[i];
+    // every corner must also have w > 0 (a non-convex quad wraps through infinity)
+    for (int i = 0; i < 4; i++) if (hi[6] * P[i * 2] + hi[7] * P[i * 2 + 1] + hi[8] <= 0) return false;
+    return true;
+}
+
 static void blitRows(const Blit& B, Frame& out, int y0, int y1, int x0, int x1) {
     const Frame& S = *B.src;
     const Pipe& P = *B.P;
@@ -650,18 +722,49 @@ static void blitRows(const Blit& B, Frame& out, int y0, int y1, int x0, int x1) 
         uint32_t* row = out.px.data() + (size_t)y * out.w;
         float dy = y + 0.5f - (float)B.cy;
         for (int x = x0; x < x1; x++) {
-            float dx = x + 0.5f - (float)B.cx;
-            float lx = dx * cr + dy * sr, ly = -dx * sr + dy * cr;
-            float a = lx * idw + 0.5f, b = ly * idh + 0.5f;
-            float ca = std::min(a - wl, wr - a) * dwf + 0.5f;
-            float cb = std::min(b - wt, wb - b) * dhf + 0.5f;
+            float a, b, ca, cb, lod = 0;
+            if (!B.persp) {
+                float dx = x + 0.5f - (float)B.cx;
+                float lx = dx * cr + dy * sr, ly = -dx * sr + dy * cr;
+                a = lx * idw + 0.5f; b = ly * idh + 0.5f;
+                ca = std::min(a - wl, wr - a) * dwf + 0.5f;
+                cb = std::min(b - wt, wb - b) * dhf + 0.5f;
+            } else {
+                // projective: uv = H^-1 * pixel; derivatives give the anti-aliased edge and the mip level
+                float px = x + 0.5f, py = y + 0.5f;
+                float wq = (float)(B.hi[6] * px + B.hi[7] * py + B.hi[8]);
+                if (wq <= 1e-9f) continue;
+                float iw = 1.f / wq;
+                a = (float)(B.hi[0] * px + B.hi[1] * py + B.hi[2]) * iw;
+                b = (float)(B.hi[3] * px + B.hi[4] * py + B.hi[5]) * iw;
+                float dax = ((float)B.hi[0] - a * (float)B.hi[6]) * iw, day = ((float)B.hi[1] - a * (float)B.hi[7]) * iw;
+                float dbx = ((float)B.hi[3] - b * (float)B.hi[6]) * iw, dby = ((float)B.hi[4] - b * (float)B.hi[7]) * iw;
+                float la = std::sqrt(dax * dax + day * day), lb = std::sqrt(dbx * dbx + dby * dby);
+                ca = std::min(a - wl, wr - a) / std::max(la, 1e-7f) + 0.5f;
+                cb = std::min(b - wt, wb - b) / std::max(lb, 1e-7f) + 0.5f;
+                if (B.mips) {
+                    float fx = std::hypot(dax * sw * du, dbx * sh * dv), fy = std::hypot(day * sw * du, dby * sh * dv);
+                    float l = std::log2(std::max({fx, fy, 1e-6f}));
+                    lod = std::max(0.f, l + B.depthK * std::max(0.f, l - B.lodRef));
+                }
+            }
             if (ca <= 0 || cb <= 0) continue;
             float cov = std::min(ca, 1.f) * std::min(cb, 1.f);
             if (P.mask) { cov *= maskCoverage(P, a, b, dwf, dhf); if (cov <= 0.002f) continue; }
             if (B.shape) { cov *= transitionCoverage(B.shape, a, b, B.shapeP, dwf / dhf); if (cov <= 0.002f) continue; }
             float sa_ = P.flipH ? 1 - a : a, sb_ = P.flipV ? 1 - b : b;
             float s[4];
-            sampleBilinear(S, (float)(B.u0 + sa_ * du) * sw - 0.5f, (float)(B.v0 + sb_ * dv) * sh - 0.5f, s);
+            float su = (float)(B.u0 + sa_ * du), sv = (float)(B.v0 + sb_ * dv);
+            if (lod > 0.02f) sampleLod(S, *B.mips, su, sv, lod, s);
+            else sampleBilinear(S, su * sw - 0.5f, sv * sh - 0.5f, s);
+            if (B.matte) {  // cut-out: keep only the person
+                float mx = std::clamp(su * B.mw - 0.5f, 0.f, (float)B.mw - 1.001f), my = std::clamp(sv * B.mh - 0.5f, 0.f, (float)B.mh - 1.001f);
+                int ix = (int)mx, iy = (int)my; float fx = mx - ix, fy = my - iy;
+                const uint8_t* m0 = B.matte + (size_t)iy * B.mw + ix; const uint8_t* m1 = m0 + B.mw;
+                float m = ((m0[0] * (1 - fx) + m0[1] * fx) * (1 - fy) + (m1[0] * (1 - fx) + m1[1] * fx) * fy) / 255.f;
+                if (m <= 0.004f) continue;
+                for (int c = 0; c < 4; c++) s[c] *= m;
+            }
             float sb = s[0], sg = s[1], srr = s[2], sa = s[3];
             if (sa <= 0.5f) continue;
             if (colorAny) {
@@ -1338,8 +1441,21 @@ void Renderer::render(const Project& p, const Timeline& tl, double t, Frame& out
         else sx = sy = std::min(W / cw, H / ch);
         bool colorOps = !(c.type == ClipType::Text || c.type == ClipType::Color || c.type == ClipType::Shape);
         Pipe pipe = buildPipe(c, p.dir, colorOps);
+        // cut-out: only frames analysed by `vedit cutout` are shown (an un-analysed copy would hide the sticker)
+        const uint8_t* matte = nullptr;
+        int mw = 0, mh = 0;
+        if (c.cutout && srcp && c.type == ClipType::Video) {
+            auto mi = loadMatte(p.mediaPath(c));
+            int idx = mi ? mi->indexAt(s.srcTime) : -1;
+            if (idx < 0) continue;
+            if (mi != srcp->matte || idx != srcp->matteIdx) {
+                if (!mi->frameAt(s.srcTime, srcp->matteBuf)) continue;
+                srcp->matte = mi; srcp->matteIdx = idx;
+            }
+            matte = srcp->matteBuf.data(); mw = mi->w; mh = mi->h;
+        }
         // background fill for this clip (blurred copy / colour) under it
-        if (!c.bgFill.empty() && (c.type == ClipType::Video || c.type == ClipType::Image)) {
+        if (!c.bgFill.empty() && !c.pin.on && !c.cutout && (c.type == ClipType::Video || c.type == ClipType::Image)) {
             if (c.bgFill == "color") {
                 uint32_t a = (uint32_t)(c.bgColor.a * s.opacity);
                 uint32_t col = (a << 24) | ((c.bgColor.r * a / 255) << 16) | ((c.bgColor.g * a / 255) << 8) | (c.bgColor.b * a / 255);
@@ -1375,16 +1491,49 @@ void Renderer::render(const Project& p, const Timeline& tl, double t, Frame& out
         B.cosr = std::cos(rad); B.sinr = std::sin(rad);
         B.u0 = cl; B.u1 = 1 - cr; B.v0 = ct; B.v1 = 1 - cb;
         B.wl = s.wipeL; B.wr = s.wipeR; B.wt = s.wipeT; B.wb = s.wipeB;
-        boxes[c.id] = {B.cx, B.cy, B.dw, B.dh, s.rotation};
+        B.matte = matte; B.mw = mw; B.mh = mh;
+        double bx0, bx1, by0, by1;  // output-pixel bounds of the layer
+        if (c.pin.on) {
+            double q[8];
+            c.pin.at(std::clamp(t - c.start, 0.0, c.duration), q);
+            double P[8];
+            for (int i = 0; i < 4; i++) { P[i * 2] = q[i * 2] * W * kx; P[i * 2 + 1] = q[i * 2 + 1] * H * ky; }
+            if (!pinHomography(P, B.hi)) continue;  // degenerate quad
+            B.persp = true;
+            auto len = [&](int i, int j) { return std::hypot(P[j * 2] - P[i * 2], P[j * 2 + 1] - P[i * 2 + 1]); };
+            B.dw = (len(0, 1) + len(3, 2)) / 2; B.dh = (len(0, 3) + len(1, 2)) / 2;
+            bx0 = std::min({P[0], P[2], P[4], P[6]}); bx1 = std::max({P[0], P[2], P[4], P[6]});
+            by0 = std::min({P[1], P[3], P[5], P[7]}); by1 = std::max({P[1], P[3], P[5], P[7]});
+            boxes[c.id] = {(bx0 + bx1) / 2, (by0 + by1) / 2, bx1 - bx0, by1 - by0, 0};
+            buildMips(*f, pinMips);
+            B.mips = &pinMips;
+            B.depthK = (float)(4 * std::clamp(c.pin.depthBlur, 0.0, 1.0));
+            {   // source-pixel footprint at the corners: the smallest one is the nearest part of the "floor"
+                double du = B.u1 - B.u0, dv = B.v1 - B.v0, lmin = 1e9;
+                for (int i = 0; i < 4; i++) {
+                    double cx = P[i * 2] + (P[((i + 2) % 4) * 2] - P[i * 2]) * 0.02, cy = P[i * 2 + 1] + (P[((i + 2) % 4) * 2 + 1] - P[i * 2 + 1]) * 0.02;
+                    double w = B.hi[6] * cx + B.hi[7] * cy + B.hi[8];
+                    if (w <= 0) continue;
+                    double a = (B.hi[0] * cx + B.hi[1] * cy + B.hi[2]) / w, b = (B.hi[3] * cx + B.hi[4] * cy + B.hi[5]) / w;
+                    double dax = (B.hi[0] - a * B.hi[6]) / w, day = (B.hi[1] - a * B.hi[7]) / w, dbx = (B.hi[3] - b * B.hi[6]) / w, dby = (B.hi[4] - b * B.hi[7]) / w;
+                    double fx = std::hypot(dax * f->w * du, dbx * f->h * dv), fy = std::hypot(day * f->w * du, dby * f->h * dv);
+                    lmin = std::min(lmin, std::log2(std::max({fx, fy, 1e-6})));
+                }
+                B.lodRef = (float)(lmin < 1e8 ? lmin : 0);
+            }
+        } else {
+            boxes[c.id] = {B.cx, B.cy, B.dw, B.dh, s.rotation};
+            double hx = B.dw / 2, hy = B.dh / 2;
+            double ex = std::fabs(hx * B.cosr) + std::fabs(hy * B.sinr), ey = std::fabs(hx * B.sinr) + std::fabs(hy * B.cosr);
+            bx0 = B.cx - ex; bx1 = B.cx + ex; by0 = B.cy - ey; by1 = B.cy + ey;
+        }
         if (B.wl >= B.wr || B.wt >= B.wb || B.dw < 0.5 || B.dh < 0.5) continue;
         B.opacity = (float)s.opacity;
         B.P = &pipe;
         B.shape = s.shape; B.shapeP = (float)s.shapeP;
-        double hx = B.dw / 2, hy = B.dh / 2;
-        double ex = std::fabs(hx * B.cosr) + std::fabs(hy * B.sinr), ey = std::fabs(hx * B.sinr) + std::fabs(hy * B.cosr);
         // clamp in double before converting: huge scales/offsets must not overflow int
-        int x0 = (int)std::clamp(std::floor(B.cx - ex - 1), 0.0, (double)outW), x1 = (int)std::clamp(std::ceil(B.cx + ex + 1), 0.0, (double)outW);
-        int y0 = (int)std::clamp(std::floor(B.cy - ey - 1), 0.0, (double)outH), y1 = (int)std::clamp(std::ceil(B.cy + ey + 1), 0.0, (double)outH);
+        int x0 = (int)std::clamp(std::floor(bx0 - 1), 0.0, (double)outW), x1 = (int)std::clamp(std::ceil(bx1 + 1), 0.0, (double)outW);
+        int y0 = (int)std::clamp(std::floor(by0 - 1), 0.0, (double)outH), y1 = (int)std::clamp(std::ceil(by1 + 1), 0.0, (double)outH);
         if (x0 >= x1 || y0 >= y1) continue;
         int rows = y1 - y0;
         int chunk = std::max(8, rows / (pool.size() * 4));

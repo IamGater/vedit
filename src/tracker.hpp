@@ -7,6 +7,8 @@
 namespace ve {
 
 bool trackerAvailable(std::string* err = nullptr);
+std::string modelDir();  // <exe>/tracker: onnxruntime.dll and the ONNX models
+bool downloadFile(const std::string& url, const std::string& dst, std::function<bool(double)> fn, std::string& err);
 // Downloads onnxruntime.dll (from the official release zip) and the VitTrack model into <exe>/tracker.
 bool installTracker(const std::function<bool(double, const std::string&)>& progress, std::string& err);
 
