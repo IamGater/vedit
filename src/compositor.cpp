@@ -544,6 +544,7 @@ struct Blit {
     double wl, wr, wt, wb;              // visible layer-uv window (wipes)
     float opacity;
     const Pipe* P;
+    int shape = 0; float shapeP = 1;  // transition reveal shape (layer coordinates)
 };
 
 static inline void sampleBilinear(const Frame& f, float x, float y, float out[4]) {
@@ -657,6 +658,7 @@ static void blitRows(const Blit& B, Frame& out, int y0, int y1, int x0, int x1) 
             if (ca <= 0 || cb <= 0) continue;
             float cov = std::min(ca, 1.f) * std::min(cb, 1.f);
             if (P.mask) { cov *= maskCoverage(P, a, b, dwf, dhf); if (cov <= 0.002f) continue; }
+            if (B.shape) { cov *= transitionCoverage(B.shape, a, b, B.shapeP, dwf / dhf); if (cov <= 0.002f) continue; }
             float sa_ = P.flipH ? 1 - a : a, sb_ = P.flipV ? 1 - b : b;
             float s[4];
             sampleBilinear(S, (float)(B.u0 + sa_ * du) * sw - 0.5f, (float)(B.v0 + sb_ * dv) * sh - 0.5f, s);
@@ -886,8 +888,23 @@ void Renderer::applyEffectFull(const Clip& c, double lt, double strength, Frame&
             }
         });
     };
-    if (beat && (e == "blur" || e == "pixelate" || e == "invert" || e == "vhs")) { I *= env; if (I <= 0.01f) return; }
-    if (beat && (e == "grain" || e == "vignette")) I *= 0.35f + 0.65f * env;
+    if (beat && (e == "blur" || e == "pixelate" || e == "invert" || e == "vhs" || e == "zoom_blur" || e == "motion_blur" || e == "swirl" ||
+                 e == "fisheye" || e == "wave" || e == "whiteout")) { I *= env; if (I <= 0.01f) return; }
+    if (beat && (e == "grain" || e == "vignette" || e == "light_leak" || e == "crt" || e == "old_film")) I *= 0.35f + 0.65f * env;
+    // pixel helpers (premultiplied ARGB; colour channels kept <= alpha)
+    auto pack = [](uint32_t a, float r, float g, float b) {
+        float A = (float)a;
+        return (a << 24) | ((uint32_t)std::clamp(r + 0.5f, 0.f, A) << 16) | ((uint32_t)std::clamp(g + 0.5f, 0.f, A) << 8) | (uint32_t)std::clamp(b + 0.5f, 0.f, A);
+    };
+    auto warp = [&](auto&& fn) {  // out(x,y) = canvas sampled at fn(x,y)
+        pool.parallelFor(H, [&](int y) {
+            for (int x = 0; x < W; x++) {
+                float sx, sy;
+                fn((float)x + 0.5f, (float)y + 0.5f, sx, sy);
+                sampleCanvas(fxTmp, W, H, sx - 0.5f, sy - 0.5f, out.px[(size_t)y * W + x]);
+            }
+        });
+    };
     if (e == "shake") {
         float A = I * 0.03f * W * (beat ? 0.15f + 0.85f * env : 1.f);
         transform(1 + 0.07f * I, A * noise1(t * 9), A * noise1(t * 9 + 57), 0.03f * I * noise1(t * 7 + 13));
@@ -993,6 +1010,243 @@ void Renderer::applyEffectFull(const Clip& c, double lt, double strength, Frame&
         });
     } else if (e == "mirror") {
         for (int y = 0; y < H; y++) for (int x = W / 2; x < W; x++) out.px[(size_t)y * W + x] = fxTmp[(size_t)y * W + (W - 1 - x)];
+    } else if (e == "whiteout") {  // towards white (flash transitions)
+        float a = std::min(1.f, I);
+        for (auto& p : out.px) {
+            uint32_t al = p >> 24;
+            float r = (float)((p >> 16) & 255), g = (float)((p >> 8) & 255), b = (float)(p & 255);
+            p = pack(al, r + (al - r) * a, g + (al - g) * a, b + (al - b) * a);
+        }
+    } else if (e == "zoom_blur") {  // radial blur towards the centre
+        const int N = 12;
+        float k = 0.16f * I;
+        float cx = W / 2.f, cy = H / 2.f;
+        pool.parallelFor(H, [&](int y) {
+            for (int x = 0; x < W; x++) {
+                float dx = x + 0.5f - cx, dy = y + 0.5f - cy, acc[4] = {0, 0, 0, 0};
+                for (int i = 0; i < N; i++) {
+                    float s = 1 - k * i / (N - 1);
+                    uint32_t v;
+                    sampleCanvas(fxTmp, W, H, cx + dx * s - 0.5f, cy + dy * s - 0.5f, v);
+                    for (int ch = 0; ch < 4; ch++) acc[ch] += (float)((v >> (ch * 8)) & 255);
+                }
+                uint32_t o = 0;
+                for (int ch = 0; ch < 4; ch++) o |= (uint32_t)(acc[ch] / N + 0.5f) << (ch * 8);
+                out.px[(size_t)y * W + x] = o;
+            }
+        });
+    } else if (e == "motion_blur") {  // horizontal smear (two box passes)
+        int r = std::max(1, (int)(0.035f * W * I));
+        pool.parallelFor(H, [&](int y) {
+            std::vector<uint32_t> buf(W);
+            auto box = [&](const uint32_t* src, uint32_t* dst) {
+                uint32_t s[4] = {0, 0, 0, 0};
+                auto at = [&](int x) { return src[std::clamp(x, 0, W - 1)]; };
+                for (int x = -r; x <= r; x++) { uint32_t v = at(x); for (int ch = 0; ch < 4; ch++) s[ch] += (v >> (ch * 8)) & 255; }
+                uint32_t n = 2 * r + 1;
+                for (int x = 0; x < W; x++) {
+                    uint32_t o = 0;
+                    for (int ch = 0; ch < 4; ch++) o |= (s[ch] / n) << (ch * 8);
+                    dst[x] = o;
+                    uint32_t add = at(x + r + 1), sub = at(x - r);
+                    for (int ch = 0; ch < 4; ch++) s[ch] += ((add >> (ch * 8)) & 255) - ((sub >> (ch * 8)) & 255);
+                }
+            };
+            box(fxTmp.data() + (size_t)y * W, buf.data());
+            box(buf.data(), out.px.data() + (size_t)y * W);
+        });
+    } else if (e == "wave") {
+        float A = 0.018f * W * I;
+        float ph = (float)(t * 3);
+        warp([&](float x, float y, float& sx, float& sy) {
+            sx = x + A * std::sin(y / H * 18.85f + ph);
+            sy = y + A * 0.5f * std::sin(x / W * 12.57f + ph * 0.8f);
+        });
+    } else if (e == "fisheye") {
+        float k = 0.5f * std::min(1.5f, I);
+        float cx = W / 2.f, cy = H / 2.f, R = std::sqrt(cx * cx + cy * cy);
+        warp([&](float x, float y, float& sx, float& sy) {
+            float nx = (x - cx) / R, ny = (y - cy) / R, r2 = nx * nx + ny * ny;
+            float f = 1 - k + k * r2;
+            sx = cx + nx * f * R; sy = cy + ny * f * R;
+        });
+    } else if (e == "swirl") {
+        float cx = W / 2.f, cy = H / 2.f, R = 0.75f * std::sqrt(cx * cx + cy * cy);
+        float ang = I * 3.f * (1 + 0.15f * std::sin((float)t * 1.5f));
+        warp([&](float x, float y, float& sx, float& sy) {
+            float dx = x - cx, dy = y - cy, r = std::sqrt(dx * dx + dy * dy);
+            if (r >= R) { sx = x; sy = y; return; }
+            float f = 1 - r / R, a = ang * f * f, cs = std::cos(a), sn = std::sin(a);
+            sx = cx + dx * cs - dy * sn; sy = cy + dx * sn + dy * cs;
+        });
+    } else if (e == "kaleido") {
+        int n = 4 + 2 * (int)std::lround(std::min(2.f, I) * 2);
+        float seg = 6.2831853f / n, rot = (float)t * 0.3f;
+        float cx = W / 2.f, cy = H / 2.f;
+        warp([&](float x, float y, float& sx, float& sy) {
+            float dx = x - cx, dy = y - cy, r = std::sqrt(dx * dx + dy * dy);
+            float a = std::atan2(dy, dx) + rot;
+            a = a - seg * std::floor(a / seg);
+            if (a > seg / 2) a = seg - a;
+            sx = cx + r * std::cos(a); sy = cy + r * std::sin(a);
+        });
+    } else if (e == "grid") {  // the frame repeated 2x2 (3x3 when strong)
+        int n = I > 0.9f ? 3 : 2;
+        warp([&](float x, float y, float& sx, float& sy) {
+            sx = std::fmod(x * n, (float)W); sy = std::fmod(y * n, (float)H);
+        });
+    } else if (e == "strobe") {
+        bool dark;
+        if (beat) dark = env < 0.5f;
+        else { double ph = t * 6 - std::floor(t * 6); dark = ph >= 0.5; }
+        if (!dark) return;
+        float k = 1 - 0.85f * std::min(1.f, I);
+        for (auto& p : out.px) p = pack(p >> 24, ((p >> 16) & 255) * k, ((p >> 8) & 255) * k, (p & 255) * k);
+    } else if (e == "old_film") {  // sepia, flicker, grain, vignette and scratches
+        float a = std::min(1.f, I);
+        float flick = 1 + 0.07f * I * noise1(t * 14) + 0.04f * I * noise1(t * 37 + 5);
+        uint32_t seed = (uint32_t)(t * 18);
+        int nScr = (int)(hash1(seed * 2.3) * 3.99f * a);
+        float scrX[4];
+        for (int k = 0; k < nScr; k++) scrX[k] = hash1(seed * 4.1 + k * 9.7) * W;
+        float scrW = std::max(1.f, W / 900.f);
+        pool.parallelFor(H, [&](int y) {
+            for (int x = 0; x < W; x++) {
+                uint32_t& p = out.px[(size_t)y * W + x];
+                uint32_t al = p >> 24;
+                float r = (float)((p >> 16) & 255), g = (float)((p >> 8) & 255), b = (float)(p & 255);
+                float l = 0.299f * r + 0.587f * g + 0.114f * b;
+                float sr = l * 1.07f + 12, sg = l * 0.93f + 4, sb = l * 0.72f;
+                r += (sr - r) * a; g += (sg - g) * a; b += (sb - b) * a;
+                float u = (x + 0.5f) / W - 0.5f, v = (y + 0.5f) / H - 0.5f;
+                float k = flick * (1 - smoothstep(0.3f, 0.8f, std::sqrt(u * u + v * v)) * 0.6f * a);
+                float n = (hash1(x * 0.731 + y * 1.379 + seed * 17.13) - 0.5f) * 36 * a;
+                r = r * k + n; g = g * k + n; b = b * k + n;
+                for (int s = 0; s < nScr; s++) if (std::fabs(x - scrX[s]) < scrW) { r = r * 0.5f + 110; g = g * 0.5f + 100; b = b * 0.5f + 85; }
+                p = pack(al, r, g, b);
+            }
+        });
+    } else if (e == "crt") {  // scanlines + RGB stripe mask
+        float a = std::min(1.f, I);
+        int pitch = std::max(2, H / 270);
+        pool.parallelFor(H, [&](int y) {
+            float line = (y % (pitch + 1)) == pitch ? 1 - 0.55f * a : 1.f;
+            for (int x = 0; x < W; x++) {
+                uint32_t& p = out.px[(size_t)y * W + x];
+                int col = (x / std::max(1, pitch / 2 + 1)) % 3;
+                float m[3] = {1 - 0.18f * a, 1 - 0.18f * a, 1 - 0.18f * a};
+                m[col] = 1 + 0.12f * a;
+                float u = (x + 0.5f) / W - 0.5f, v = (y + 0.5f) / H - 0.5f;
+                float k = line * (1 - smoothstep(0.35f, 0.75f, std::sqrt(u * u + v * v)) * 0.5f * a);
+                p = pack(p >> 24, ((p >> 16) & 255) * m[0] * k, ((p >> 8) & 255) * m[1] * k, (p & 255) * m[2] * k);
+            }
+        });
+    } else if (e == "snow" || e == "rain") {
+        bool snow = e == "snow";
+        int N = (int)((snow ? 260 : 420) * std::min(2.f, I));
+        float sc = W / 1280.f;
+        for (int i = 0; i < N; i++) {
+            float h1 = hash1(i * 1.37 + 0.5), h2 = hash1(i * 2.71 + 3.1), h3 = hash1(i * 5.13 + 7.7);
+            if (snow) {
+                float rad = (1.5f + 4.f * h3 * h3) * sc;
+                float spd = 0.05f + 0.12f * h3;
+                float fy = (float)(h2 + t * spd);
+                float py = (fy - std::floor(fy)) * (H + 8 * rad) - 4 * rad;
+                float px = h1 * W + std::sin((float)t * (0.8f + h2) + h1 * 40) * 0.015f * W;
+                float al = 0.55f + 0.4f * h3;
+                int x0 = std::max(0, (int)(px - rad - 1)), x1 = std::min(W - 1, (int)(px + rad + 1));
+                int y0 = std::max(0, (int)(py - rad - 1)), y1 = std::min(H - 1, (int)(py + rad + 1));
+                for (int y = y0; y <= y1; y++) for (int x = x0; x <= x1; x++) {
+                    float d = std::sqrt((x + 0.5f - px) * (x + 0.5f - px) + (y + 0.5f - py) * (y + 0.5f - py));
+                    float cov = std::clamp(rad - d + 0.5f, 0.f, 1.f) * al;
+                    if (cov <= 0) continue;
+                    uint32_t& p = out.px[(size_t)y * W + x];
+                    uint32_t A = p >> 24;
+                    float r = (float)((p >> 16) & 255), g = (float)((p >> 8) & 255), b = (float)(p & 255);
+                    p = pack(A, r + (A - r) * cov, g + (A - g) * cov, b + (A - b) * cov);
+                }
+            } else {
+                float len = (0.03f + 0.04f * h3) * H, spd = 1.4f + 1.2f * h3;
+                float fy = (float)(h2 + t * spd);
+                float py = (fy - std::floor(fy)) * (H + len) - len;
+                float px = h1 * (W + 0.2f * H) - 0.1f * H;
+                float al = 0.3f + 0.35f * h3;
+                int steps = (int)len;
+                for (int s = 0; s < steps; s++) {
+                    float f = (float)s / std::max(1, steps);
+                    int x = (int)(px + 0.18f * len * f), y = (int)(py + len * f);
+                    if (x < 0 || x >= W || y < 0 || y >= H) continue;
+                    uint32_t& p = out.px[(size_t)y * W + x];
+                    uint32_t A = p >> 24;
+                    float cov = al * f;
+                    float r = (float)((p >> 16) & 255), g = (float)((p >> 8) & 255), b = (float)(p & 255);
+                    p = pack(A, r + (A * 0.85f - r) * cov, g + (A * 0.9f - g) * cov, b + (A - b) * cov);
+                }
+            }
+        }
+    } else if (e == "light_leak") {  // warm light drifting over the frame (screen blend)
+        float a = std::min(1.5f, I) * 0.8f;
+        float tt = (float)t;
+        struct Blob { float x, y, r, cr, cg, cb; } bl[3] = {
+            {0.15f + 0.25f * std::sin(tt * 0.45f), 0.2f + 0.2f * std::sin(tt * 0.31f + 1), 0.55f, 1.f, 0.55f, 0.15f},
+            {0.85f + 0.2f * std::sin(tt * 0.37f + 2), 0.75f + 0.2f * std::sin(tt * 0.5f), 0.5f, 1.f, 0.25f, 0.45f},
+            {0.5f + 0.4f * std::sin(tt * 0.23f + 4), 0.5f + 0.3f * std::sin(tt * 0.41f + 3), 0.35f, 1.f, 0.85f, 0.55f}};
+        float asp = (float)W / H;
+        pool.parallelFor(H, [&](int y) {
+            float v = (y + 0.5f) / H;
+            for (int x = 0; x < W; x++) {
+                float u = (x + 0.5f) / W;
+                float lr = 0, lg = 0, lb = 0;
+                for (auto& B : bl) {
+                    float dx = (u - B.x) * asp, dy = v - B.y, g = std::exp(-(dx * dx + dy * dy) / (B.r * B.r));
+                    lr += B.cr * g; lg += B.cg * g; lb += B.cb * g;
+                }
+                uint32_t& p = out.px[(size_t)y * W + x];
+                uint32_t A = p >> 24;
+                float r = (float)((p >> 16) & 255), gg = (float)((p >> 8) & 255), b = (float)(p & 255);
+                lr = std::min(1.f, lr * a); lg = std::min(1.f, lg * a); lb = std::min(1.f, lb * a);
+                p = pack(A, r + (A - r) * lr, gg + (A - gg) * lg, b + (A - b) * lb);
+            }
+        });
+    } else if (e == "sketch") {  // pencil drawing from the edges
+        float a = std::min(1.f, I);
+        auto lum = [&](int x, int y) {
+            uint32_t p = fxTmp[(size_t)std::clamp(y, 0, H - 1) * W + std::clamp(x, 0, W - 1)];
+            return 0.299f * ((p >> 16) & 255) + 0.587f * ((p >> 8) & 255) + 0.114f * (p & 255);
+        };
+        float gain = 2.2f + 2.f * I;
+        pool.parallelFor(H, [&](int y) {
+            for (int x = 0; x < W; x++) {
+                float gx = lum(x + 1, y - 1) + 2 * lum(x + 1, y) + lum(x + 1, y + 1) - lum(x - 1, y - 1) - 2 * lum(x - 1, y) - lum(x - 1, y + 1);
+                float gy = lum(x - 1, y + 1) + 2 * lum(x, y + 1) + lum(x + 1, y + 1) - lum(x - 1, y - 1) - 2 * lum(x, y - 1) - lum(x + 1, y - 1);
+                float ed = std::min(1.f, std::sqrt(gx * gx + gy * gy) / 1020.f * gain);
+                float pencil = 250 * (1 - ed) * (0.85f + 0.15f * lum(x, y) / 255);
+                uint32_t& p = out.px[(size_t)y * W + x];
+                uint32_t A = p >> 24;
+                float r = (float)((p >> 16) & 255), g = (float)((p >> 8) & 255), b = (float)(p & 255);
+                float pr = pencil * A / 255.f;
+                p = pack(A, r + (pr - r) * a, g + (pr - g) * a, b + (pr * 0.97f - b) * a);
+            }
+        });
+    } else if (e == "halftone") {  // comic-style colour dots
+        int s = std::max(4, (int)(W * 0.006f * (1 + 2 * std::min(2.f, I))));
+        pool.parallelFor((H + s - 1) / s, [&](int by) {
+            for (int bx = 0; bx * s < W; bx++) {
+                int cx = std::min(W - 1, bx * s + s / 2), cy = std::min(H - 1, by * s + s / 2);
+                uint32_t v = fxTmp[(size_t)cy * W + cx];
+                uint32_t A = v >> 24;
+                float r = (float)((v >> 16) & 255), g = (float)((v >> 8) & 255), b = (float)(v & 255);
+                float l = (0.299f * r + 0.587f * g + 0.114f * b) / std::max(1.f, (float)A);
+                float rad = s * 0.5f * 1.25f * std::sqrt(std::clamp(l, 0.f, 1.f)) + 0.3f;
+                for (int y = by * s; y < std::min(H, (by + 1) * s); y++) for (int x = bx * s; x < std::min(W, (bx + 1) * s); x++) {
+                    float d = std::sqrt((x + 0.5f - cx - 0.5f) * (x + 0.5f - cx - 0.5f) + (y + 0.5f - cy - 0.5f) * (y + 0.5f - cy - 0.5f));
+                    float cov = std::clamp(rad - d + 0.5f, 0.f, 1.f);
+                    float k = 0.2f + 0.8f * cov;
+                    float boost = 1.25f;
+                    out.px[(size_t)y * W + x] = pack(A, r * k * boost, g * k * boost, b * k * boost);
+                }
+            }
+        });
     }
 }
 
@@ -1045,7 +1299,7 @@ void Renderer::render(const Project& p, const Timeline& tl, double t, Frame& out
             applyEffect(c, t - c.start, s.opacity, out, tl, t);
             continue;
         }
-        if (s.opacity <= 0.002 || s.scale <= 0) continue;
+        if (s.opacity <= 0.002 || s.scale <= 0 || (s.shape && s.shapeP <= 0)) continue;
         const Frame* f = nullptr;
         double nw = 0, nh = 0;
         std::string fit = c.fit;
@@ -1104,6 +1358,7 @@ void Renderer::render(const Project& p, const Timeline& tl, double t, Frame& out
                 Bb.dw = cw * cover * kx; Bb.dh = ch * cover * ky; Bb.cx = W / 2 * kx; Bb.cy = H / 2 * ky;
                 Bb.cosr = 1; Bb.sinr = 0; Bb.u0 = cl; Bb.u1 = 1 - cr; Bb.v0 = ct; Bb.v1 = 1 - cb;
                 Bb.wl = 0; Bb.wr = 1; Bb.wt = 0; Bb.wb = 1; Bb.opacity = (float)s.opacity;
+                Bb.shape = s.shape; Bb.shapeP = (float)s.shapeP;
                 Pipe bp = pipe; bp.mask = 0; bp.blend = 0; bp.chroma = false;
                 Bb.P = &bp;
                 pool.parallelFor(std::max(1, outH / 32), [&](int i) {
@@ -1124,6 +1379,7 @@ void Renderer::render(const Project& p, const Timeline& tl, double t, Frame& out
         if (B.wl >= B.wr || B.wt >= B.wb || B.dw < 0.5 || B.dh < 0.5) continue;
         B.opacity = (float)s.opacity;
         B.P = &pipe;
+        B.shape = s.shape; B.shapeP = (float)s.shapeP;
         double hx = B.dw / 2, hy = B.dh / 2;
         double ex = std::fabs(hx * B.cosr) + std::fabs(hy * B.sinr), ey = std::fabs(hx * B.sinr) + std::fabs(hy * B.cosr);
         // clamp in double before converting: huge scales/offsets must not overflow int

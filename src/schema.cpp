@@ -31,11 +31,16 @@ Tracks: "kind" video|audio, optional "muted", "hidden". Clips on one track must 
  brightness 0 (-1..1)  contrast 1 (0..3)  saturation 1 (0..3)
  filter    bw | sepia | vintage | warm | cool | vivid | fade | dramatic
  transition  joins this clip with the PREVIOUS clip on the same track (they must touch):
-           "crossfade" | "fade_black" | "slide_left|right|up|down" (push) | "wipe_left|right|up|down" | "zoom"
-           string, or {"type":"crossfade","duration":0.8}; default duration 0.5.
+           smooth:  crossfade | fade_black | fade_white | flash | blur
+           motion:  zoom | zoom_out | zoom_blur | spin | slide_left|right|up|down (push) | whip_left|right (push + smear)
+           shapes:  wipe_left|right|up|down | circle | diamond | heart | clock | barn | blinds | stripes | squares
+           fx:      glitch | pixelate | rgb | swirl | light (light leak)
+           string, or {"type":"crossfade","duration":0.8}; default duration 0.5. The fx ones (and flash, blur,
+           fade_white, zoom_blur, whip, spin) put an effect over the cut that also hits tracks below.
            Timing stays intact: the previous clip is extended under this one automatically.
  anim_in / anim_out   fade | zoom_in | zoom_out | pop | slide_up | slide_down | slide_left | slide_right
-           | wipe | typewriter(text)   string or {"type":"pop","duration":0.4}
+           | wipe | spin | drop | circle | diamond | clock | barn | heart | blinds | stripes | squares
+           | typewriter(text)   string or {"type":"pop","duration":0.4}
  keyframes {"scale":[[0,1],[5,1.25,"ease"]], "x":[[0,0.45],[5,0.55]], "volume":[[0,1],[2,0.2]]}
            props: x y scale rotation opacity volume. [time_from_clip_start, value, ease?]
            ease (applies from that key to the next): linear | ease | in | out | hold
@@ -72,7 +77,9 @@ Tracks: "kind" video|audio, optional "muted", "hidden". Clips on one track must 
  mask      same object as above, but x,y,w,h are fractions of the CANVAS: the effect (or filter strip)
            applies only inside that area, e.g. blur a licence plate, invert a circle; invert = outside
  effect    shake | zoom_pulse | blur | rgb_split | glitch | vhs | flash | pixelate | letterbox | invert
-           | grain | vignette | mirror        intensity 0.5 (0..1.5)   fx_speed 1
+           | grain | vignette | mirror | zoom_blur | motion_blur | strobe | wave | fisheye | swirl | kaleido
+           | grid (2x2, 3x3 when intensity > 0.9) | old_film | crt | sketch | halftone | snow | rain | light_leak
+           | whiteout        intensity 0.5 (0..1.5)   fx_speed 1
            beat_sync true = hit on the music's beats (audio-track clips; else video sound), beat_every 1|2|4|0.5
            (every beat / every 2nd / once a bar / twice per beat). `vedit beats music.mp3` lists tempo + beat times.
            | filter = colour strip: "filter":"vivid" + any colour fields (brightness, temperature, curve, lut...)

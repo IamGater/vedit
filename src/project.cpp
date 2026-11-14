@@ -575,7 +575,7 @@ void Project::sortClips() {
 
 // ---------------- timeline resolution ----------------
 double Layer::env(EnvKind k, double local) const {
-    bool mul = k == EnvKind::Opacity || k == EnvKind::Scale || k == EnvKind::Volume || k == EnvKind::Reveal;
+    bool mul = k == EnvKind::Opacity || k == EnvKind::Scale || k == EnvKind::Volume || k == EnvKind::Reveal || k == EnvKind::Shape;
     double r = mul ? 1 : 0;
     if (k == EnvKind::WipeL || k == EnvKind::WipeU) r = 0;
     if (k == EnvKind::WipeR || k == EnvKind::WipeD) r = 1;
@@ -586,11 +586,73 @@ double Layer::env(EnvKind k, double local) const {
         else if (local >= e.t1) v = e.v1;
         else v = e.v0 + (e.v1 - e.v0) * applyEase(e.e, (local - e.t0) / (e.t1 - e.t0));
         if (mul) r *= v;
-        else if (k == EnvKind::DX || k == EnvKind::DY) r += v;
+        else if (k == EnvKind::DX || k == EnvKind::DY || k == EnvKind::Rot) r += v;
         else if (k == EnvKind::WipeL || k == EnvKind::WipeU) r = std::max(r, v);
         else r = std::min(r, v);
     }
     return r;
+}
+
+int transitionShape(const std::string& t) {
+    static const char* names[] = {"", "circle", "diamond", "clock", "blinds", "barn", "squares", "heart", "stripes"};
+    for (int i = 1; i < (int)(sizeof(names) / sizeof(*names)); i++) if (t == names[i]) return i;
+    return 0;
+}
+
+static inline float hashCell(int x, int y) {
+    uint32_t h = (uint32_t)x * 374761393u + (uint32_t)y * 668265263u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    return (float)((h ^ (h >> 16)) & 0xFFFFFF) / 16777216.f;
+}
+
+float transitionCoverage(int shape, float u, float v, float p, float aspect) {
+    if (p >= 1) return 1;
+    if (p <= 0) return 0;
+    auto edge = [](float x, float soft) { float t = std::clamp(x / soft, 0.f, 1.f); return t * t * (3 - 2 * t); };
+    float dx = (u - 0.5f) * aspect, dy = v - 0.5f;
+    switch (shape) {
+        case 1: {  // circle growing from the centre
+            float maxR = std::sqrt(0.25f * aspect * aspect + 0.25f) + 0.02f;
+            return edge(p * maxR - std::sqrt(dx * dx + dy * dy), 0.02f);
+        }
+        case 2: {  // diamond
+            float maxR = 0.5f * aspect + 0.5f + 0.02f;
+            return edge(p * maxR - (std::fabs(dx) + std::fabs(dy)), 0.02f);
+        }
+        case 3: {  // clock hand sweeping from 12 o'clock
+            float a = std::atan2(dx, -dy);
+            if (a < 0) a += 6.2831853f;
+            return edge(p * 1.02f - a / 6.2831853f, 0.01f);
+        }
+        case 4: {  // horizontal blinds
+            float f = v * 6 - std::floor(v * 6);
+            return edge(p * 1.06f - f, 0.06f);
+        }
+        case 5: {  // barn doors opening from the centre line
+            return edge(p * 1.04f - std::fabs(u - 0.5f) * 2, 0.04f);
+        }
+        case 6: {  // squares appearing in random order
+            int n = 12, cx = (int)(u * n), cy = (int)(v * n / std::max(0.2f, aspect));
+            return edge(p * 1.15f - hashCell(cx, cy), 0.15f);
+        }
+        case 7: {  // heart growing from the centre
+            float R = p * p * 3.5f;  // classic heart curve (x^2+y^2-1)^3 - x^2 y^3 <= 0, about 2.3 units wide
+            float x = dx / R * 2.6f, y = -dy / R * 2.6f + 0.25f;
+            float a = x * x + y * y - 1;
+            float f = a * a * a - x * x * y * y * y;
+            if (f <= 0) return 1;
+            // distance to the curve ~ f / |grad f|, converted back to layer uv for a ~1% soft edge
+            float gx = 6 * a * a * x - 2 * x * y * y * y, gy = 6 * a * a * y - 3 * x * x * y * y;
+            float d = f / std::max(1e-4f, std::sqrt(gx * gx + gy * gy)) * R / 2.6f;
+            return 1 - edge(d, 0.012f);
+        }
+        case 8: {  // vertical bars dropping in one after another
+            int n = 10, i = std::min(n - 1, (int)(u * n));
+            float local = (p - i * 0.5f / n) / 0.5f;
+            return edge(local * 1.05f - v, 0.05f);
+        }
+    }
+    return 1;
 }
 
 static void addAnimPreset(Layer& L, const Effect& fx, bool in, double dur) {
@@ -613,6 +675,9 @@ static void addAnimPreset(Layer& L, const Effect& fx, bool in, double dur) {
     else if (t == "slide_left") env(EnvKind::DX, 0.08, 0);
     else if (t == "slide_right") env(EnvKind::DX, -0.08, 0);
     else if (t == "typewriter") { env(EnvKind::Reveal, 0, 1, Ease::Linear); fade = false; }
+    else if (t == "spin") { env(EnvKind::Rot, in ? -180 : 180, 0, Ease::Out); env(EnvKind::Scale, 0.4, 1, Ease::Out); }
+    else if (t == "drop") { env(EnvKind::DY, in ? -0.25 : 0.25, 0, Ease::Out); env(EnvKind::Scale, 1.15, 1, Ease::Out); }
+    else if (int sh = transitionShape(t)) { if (!L.shape || in) L.shape = sh; env(EnvKind::Shape, 0, 1, Ease::InOut); fade = false; }
     else if (t == "wipe") { if (in) L.envs.push_back({EnvKind::WipeR, a, b, 0, 1, Ease::InOut}); else L.envs.push_back({EnvKind::WipeL, a, b, 0, 1, Ease::InOut}); fade = false; }
     if (fade) env(EnvKind::Opacity, 0, 1, Ease::Linear);
 }
@@ -637,6 +702,7 @@ Timeline Timeline::build(const Project& p) {
             layers.push_back(std::move(L));
         }
         // transitions: clip B with transition joins the previous clip A on the same track
+        std::vector<Layer> fxLayers;  // effect layers some transitions add over the cut (blur, glitch, flash...)
         for (size_t i = 1; i < layers.size(); i++) {
             Layer& B = layers[i]; Layer& A = layers[i - 1];
             const Clip& bc = *B.clip; const Clip& ac = *A.clip;
@@ -645,7 +711,19 @@ Timeline Timeline::build(const Project& p) {
             double D = std::clamp(bc.transition.dur, std::min(0.05, bc.duration), std::min(bc.duration, 10.0));  // lo <= hi even for very short clips
             const std::string& t = bc.transition.type;
             double aEnd = ac.duration;  // A local time of the cut
-            if (t == "fade_black" || t == "dip" || t == "fade_white") {
+            // an effect over both clips: rises to its peak at `peak` (fraction of D) and falls back
+            auto addFx = [&](const char* eff, double inten, double peak = 0.5, double from = 0, double to = 1) {
+                if (!tl.synth) tl.synth = std::make_shared<std::deque<Clip>>();
+                Clip& e = tl.synth->emplace_back();
+                e.type = ClipType::Effect; e.effect = eff; e.fxIntensity = inten; e.fxSpeed = 1;
+                e.start = bc.start; e.duration = D; e.id = "~tr:" + bc.id;
+                Layer F; F.clip = &e; F.track = (int)ti; F.order = 0;
+                F.start = bc.start; F.end = bc.start + D;
+                F.envs.push_back({EnvKind::Opacity, D * from, D * peak, 0, 1, Ease::InOut});
+                F.envs.push_back({EnvKind::Opacity, D * peak, D * to, 1, 0, Ease::InOut});
+                fxLayers.push_back(std::move(F));
+            };
+            if (t == "fade_black" || t == "dip") {
                 double h = D / 2;
                 A.envs.push_back({EnvKind::Opacity, aEnd - h, aEnd, 1, 0, Ease::InOut});
                 B.envs.push_back({EnvKind::Opacity, 0, h, 0, 1, Ease::InOut});
@@ -661,8 +739,43 @@ Timeline Timeline::build(const Project& p) {
             double a0 = bc.start - ac.start, a1 = a0 + D;  // A-local window of the transition
             A.envs.push_back({EnvKind::Volume, a0, a1, 1, 0, Ease::Linear});
             B.envs.push_back({EnvKind::Volume, 0, D, 0, 1, Ease::Linear});
+            auto cutMid = [&] { B.envs.push_back({EnvKind::Opacity, D * 0.47, D * 0.53, 0, 1, Ease::Linear}); };
+            auto mixMid = [&](double w) { B.envs.push_back({EnvKind::Opacity, D * (0.5 - w / 2), D * (0.5 + w / 2), 0, 1, Ease::InOut}); };
             if (t == "crossfade" || t == "dissolve" || t == "fade") {
                 B.envs.push_back({EnvKind::Opacity, 0, D, 0, 1, Ease::InOut});
+            } else if (int sh = transitionShape(t)) {
+                B.shape = sh;
+                B.envs.push_back({EnvKind::Shape, 0, D, 0, 1, Ease::InOut});
+            } else if (t == "fade_white") { cutMid(); addFx("whiteout", 1.0); }
+            else if (t == "flash") { cutMid(); addFx("whiteout", 1.0, 0.5, 0.3, 0.85); }
+            else if (t == "blur") { mixMid(0.5); addFx("blur", 1.0); }
+            else if (t == "glitch") { cutMid(); addFx("glitch", 1.3); addFx("rgb_split", 1.0); }
+            else if (t == "pixelate") { cutMid(); addFx("pixelate", 1.2); }
+            else if (t == "rgb") { mixMid(0.6); addFx("rgb_split", 1.6); }
+            else if (t == "swirl") { mixMid(0.3); addFx("swirl", 1.4); }
+            else if (t == "light") { mixMid(0.7); addFx("light_leak", 1.2); }
+            else if (t == "zoom_blur") {
+                cutMid();
+                A.envs.push_back({EnvKind::Scale, a0, a0 + D / 2, 1, 1.3, Ease::In});
+                B.envs.push_back({EnvKind::Scale, D / 2, D, 1.3, 1, Ease::Out});
+                addFx("zoom_blur", 1.5);
+            } else if (t == "zoom_out") {
+                // B grows from a small card over A, A drifts back a little
+                B.envs.push_back({EnvKind::Opacity, 0, D * 0.35, 0, 1, Ease::InOut});
+                B.envs.push_back({EnvKind::Scale, 0, D, 0.3, 1, Ease::InOut});
+                A.envs.push_back({EnvKind::Scale, a0, a1, 1, 1.15, Ease::InOut});
+            } else if (t == "spin") {
+                mixMid(0.4);
+                A.envs.push_back({EnvKind::Rot, a0, a0 + D / 2, 0, 90, Ease::In});
+                A.envs.push_back({EnvKind::Scale, a0, a0 + D / 2, 1, 1.4, Ease::In});
+                B.envs.push_back({EnvKind::Rot, D / 2, D, -90, 0, Ease::Out});
+                B.envs.push_back({EnvKind::Scale, D / 2, D, 1.4, 1, Ease::Out});
+                addFx("zoom_blur", 0.8);
+            } else if (t == "whip_left" || t == "whip_right") {
+                double s = t == "whip_left" ? 1 : -1;
+                B.envs.push_back({EnvKind::DX, 0, D, s, 0, Ease::InOut});
+                A.envs.push_back({EnvKind::DX, a0, a1, 0, -s, Ease::InOut});
+                addFx("motion_blur", 1.5);
             } else if (t == "slide_left" || t == "push_left") {
                 B.envs.push_back({EnvKind::DX, 0, D, 1, 0, Ease::InOut});
                 A.envs.push_back({EnvKind::DX, a0, a1, 0, -1, Ease::InOut});
@@ -691,6 +804,7 @@ Timeline Timeline::build(const Project& p) {
                 B.envs.push_back({EnvKind::Opacity, 0, D, 0, 1, Ease::InOut});
             }
         }
+        for (auto& F : fxLayers) { F.order = order++; layers.push_back(std::move(F)); }
         for (auto& L : layers) {
             tl.duration = std::max(tl.duration, L.clip->end());
             L.canvasW = p.settings.width; L.canvasH = p.settings.height;
@@ -887,7 +1001,8 @@ LayerState Timeline::eval(const Layer& L, double t, int depth) {
     s.x = c.x.at(ct) + L.env(EnvKind::DX, lt);
     s.y = c.y.at(ct) + L.env(EnvKind::DY, lt);
     s.scale = c.scale.at(ct) * L.env(EnvKind::Scale, lt);
-    s.rotation = c.rotation.at(ct);
+    s.rotation = c.rotation.at(ct) + L.env(EnvKind::Rot, lt);
+    s.shape = L.shape; s.shapeP = L.shape ? std::clamp(L.env(EnvKind::Shape, lt), 0.0, 1.0) : 1;
     s.opacity = std::clamp(c.opacity.at(ct) * L.env(EnvKind::Opacity, lt), 0.0, 1.0);
     s.volume = std::max(0.0, (c.vol.animated() ? c.vol.at(ct) : c.volume) * L.env(EnvKind::Volume, lt));
     s.wipeL = L.env(EnvKind::WipeL, lt); s.wipeR = L.env(EnvKind::WipeR, lt);

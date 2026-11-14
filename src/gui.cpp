@@ -1046,6 +1046,46 @@ static void animToggle(Anim& a, double t) {
     else { a.keys.push_back({t, v, Ease::InOut}); std::sort(a.keys.begin(), a.keys.end(), [](const Key& x, const Key& y) { return x.t < y.t; }); }
 }
 static int kfState(const Anim& a, double t) { return !a.animated() ? 0 : keyIndex(a, t) >= 0 ? 2 : 1; }
+// ---- effect and transition catalogues (library cards, clip panel chips, clip names) ----
+struct FxDef { const char* key; const wchar_t* name; const wchar_t* glyph; int group; };
+static const std::vector<FxDef>& effectDefs() {
+    static const std::vector<FxDef> v = {
+        {"shake", L"Тряска", L"≈", 0}, {"zoom_pulse", L"Зум-удар", L"⦿", 0}, {"zoom_blur", L"Рывок зумом", L"✺", 0},
+        {"motion_blur", L"Смаз", L"⇶", 0}, {"flash", L"Вспышка", L"☀", 0}, {"strobe", L"Стробоскоп", L"◐", 0},
+        {"glitch", L"Глитч", L"▓", 1}, {"rgb_split", L"RGB-сдвиг", L"≡", 1}, {"vhs", L"VHS", L"▤", 1},
+        {"wave", L"Волна", L"∿", 1}, {"fisheye", L"Рыбий глаз", L"◎", 1}, {"swirl", L"Воронка", L"↻", 1},
+        {"kaleido", L"Калейдоскоп", L"✲", 1}, {"grid", L"Мультиэкран", L"⊞", 1}, {"mirror", L"Зеркало", L"◧", 1},
+        {"pixelate", L"Пиксели", L"▦", 1},
+        {"blur", L"Размытие", L"◌", 2}, {"letterbox", L"Кинорамка", L"▭", 2}, {"grain", L"Зерно", L"∴", 2},
+        {"vignette", L"Виньетка", L"◉", 2}, {"invert", L"Негатив", L"◑", 2}, {"old_film", L"Старая плёнка", L"▣", 2},
+        {"crt", L"Кинескоп", L"▥", 2}, {"sketch", L"Набросок", L"✎", 2}, {"halftone", L"Комикс", L"⁘", 2},
+        {"snow", L"Снег", L"❄", 3}, {"rain", L"Дождь", L"☂", 3}, {"light_leak", L"Засветка", L"✹", 3}};
+    return v;
+}
+static const wchar_t* const kFxGroups[] = {L"Камера и ритм", L"Искажения", L"Стиль", L"Атмосфера"};
+static std::wstring effectName(const std::string& k) {
+    for (auto& d : effectDefs()) if (k == d.key) return d.name;
+    return W(k);
+}
+struct TrDef { const char* key; const wchar_t* name; int group; };
+static const std::vector<TrDef>& transitionDefs() {
+    static const std::vector<TrDef> v = {
+        {"crossfade", L"Растворение", 0}, {"fade_black", L"Через чёрный", 0}, {"fade_white", L"Через белый", 0}, {"flash", L"Вспышка", 0}, {"blur", L"Размытие", 0},
+        {"zoom", L"Наезд", 1}, {"zoom_out", L"Отъезд", 1}, {"zoom_blur", L"Рывок зумом", 1}, {"spin", L"Вращение", 1},
+        {"slide_left", L"Сдвиг ←", 1}, {"slide_right", L"Сдвиг →", 1}, {"slide_up", L"Сдвиг ↑", 1}, {"slide_down", L"Сдвиг ↓", 1},
+        {"whip_left", L"Смаз ←", 1}, {"whip_right", L"Смаз →", 1},
+        {"wipe_right", L"Шторка →", 2}, {"wipe_left", L"Шторка ←", 2}, {"wipe_up", L"Шторка ↑", 2}, {"wipe_down", L"Шторка ↓", 2},
+        {"circle", L"Круг", 2}, {"diamond", L"Ромб", 2}, {"heart", L"Сердце", 2}, {"clock", L"Часы", 2}, {"barn", L"Створки", 2},
+        {"blinds", L"Жалюзи", 2}, {"stripes", L"Полосы", 2}, {"squares", L"Квадраты", 2},
+        {"glitch", L"Глитч", 3}, {"pixelate", L"Пиксели", 3}, {"rgb", L"RGB-сдвиг", 3}, {"swirl", L"Воронка", 3}, {"light", L"Засветка", 3}};
+    return v;
+}
+static const wchar_t* const kTrGroups[] = {L"Плавные", L"Движение", L"Формы и шторки", L"Эффектные"};
+static std::wstring transitionName(const std::string& k) {
+    for (auto& d : transitionDefs()) if (k == d.key) return d.name;
+    return W(k);
+}
+
 static std::wstring clipName(const Clip& c) {
     if (c.type == ClipType::Text) { std::wstring t = W(c.text); std::replace(t.begin(), t.end(), L'\n', L' '); return t.empty() ? L"Текст" : t; }
     if (c.type == ClipType::Color) return L"Цвет";
@@ -1056,11 +1096,7 @@ static std::wstring clipName(const Clip& c) {
         return L"Фильтр: " + (c.filter.empty() ? std::wstring(L"цвет") : it != names.end() ? it->second : W(c.filter));
     }
     if (c.type == ClipType::Effect) {
-        static const std::map<std::string, std::wstring> fx{{"shake", L"Тряска"}, {"zoom_pulse", L"Зум-удар"}, {"glitch", L"Глитч"}, {"rgb_split", L"RGB-сдвиг"},
-            {"vhs", L"VHS"}, {"flash", L"Вспышка"}, {"blur", L"Размытие"}, {"pixelate", L"Пиксели"}, {"letterbox", L"Кинорамка"}, {"grain", L"Зерно"},
-            {"vignette", L"Виньетка"}, {"invert", L"Негатив"}, {"mirror", L"Зеркало"}};
-        auto it = fx.find(c.effect);
-        return (c.beatSync ? L"♪ " : L"") + std::wstring(L"Эффект: ") + (it != fx.end() ? it->second : W(c.effect));
+        return (c.beatSync ? L"♪ " : L"") + std::wstring(L"Эффект: ") + effectName(c.effect);
     }
     if (c.type == ClipType::Shape) return L"Фигура: " + W(c.shape);
     return W(fileName(c.src));
@@ -1676,29 +1712,88 @@ static void drawThumbInto(const std::string& path, double t, RECT r) {
 }
 
 static void drawTransPreview(RECT r, const std::string& t) {
-    const uint32_t a = 0x2a7d86, b = 0x8a5cc8;
-    int w = r.right - r.left;
     if (t.empty()) { A.g.fill(r, C::panel3); A.g.text(r, L"", A.fIcon, C::text3, DT_CENTER | DT_VCENTER | DT_SINGLELINE); return; }
-    for (int i = 0; i < w; i++) {
-        float f = (float)i / w;
-        uint32_t c;
-        if (t == "crossfade") c = mix(a, b, std::clamp((f - 0.2f) / 0.6f, 0.f, 1.f));
-        else if (t == "fade_black") c = f < 0.5f ? mix(a, 0, std::clamp(f * 2.2f, 0.f, 1.f)) : mix(0, b, std::clamp((f - 0.5f) * 2.2f, 0.f, 1.f));
-        else if (t.rfind("wipe", 0) == 0) c = f < 0.55f ? b : a;
-        else if (t == "zoom") c = mix(a, b, 0.5f);
-        else c = f < 0.5f ? a : b;
-        A.g.fill({r.left + i, r.top, r.left + i + 1, r.bottom}, c);
+    int w = r.right - r.left, h = r.bottom - r.top;
+    if (w <= 0 || h <= 0) return;
+    // a frame "halfway through" the transition between two colours, cached per type and size
+    static std::map<std::string, Frame> cache;
+    std::string key = t + "|" + std::to_string(w) + "x" + std::to_string(h);
+    auto it = cache.find(key);
+    if (it == cache.end()) {
+        if (cache.size() > 200) cache.clear();
+        const uint32_t a = 0x2a7d86, b = 0x8a5cc8;
+        Frame f; f.w = w; f.h = h; f.px.resize((size_t)w * h);
+        int sh = transitionShape(t);
+        float asp = (float)w / h;
+        auto hsh = [](int i) { uint32_t x = (uint32_t)i * 2654435761u; x ^= x >> 15; return (x & 1023) / 1023.f; };
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+            float u = (x + 0.5f) / w, v = (y + 0.5f) / h;
+            uint32_t col;
+            float k;
+            if (sh) col = mix(a, b, transitionCoverage(sh, u, v, 0.55f, asp));
+            else if (t == "fade_black") col = u < 0.5f ? mix(a, 0, std::clamp(u * 2.2f, 0.f, 1.f)) : mix(0, b, std::clamp((u - 0.5f) * 2.2f, 0.f, 1.f));
+            else if (t == "fade_white" || t == "flash") {
+                float wd = t == "flash" ? 0.18f : 0.4f;
+                float wh = std::clamp(1 - std::fabs(u - 0.5f) / wd, 0.f, 1.f);
+                col = mix(u < 0.5f ? a : b, 0xffffff, wh);
+            } else if (t == "wipe_up" || t == "wipe_down") col = (t == "wipe_up" ? v > 0.45f : v < 0.55f) ? b : a;
+            else if (t.rfind("wipe", 0) == 0) col = (t == "wipe_left" ? u > 0.45f : u < 0.55f) ? b : a;
+            else if (t == "pixelate") {
+                int bs = std::max(3, w / 9);
+                float qu = ((x / bs) * bs + bs / 2.f) / w;
+                k = qu < 0.5f ? 0.f : 1.f;
+                col = mix(mix(a, b, k), (hsh(x / bs * 31 + y / bs) > 0.5f) ? 0xffffff : 0x000000, 0.15f);
+            } else if (t == "glitch") {
+                int band = y * 9 / h;
+                float sh2 = (hsh(band) - 0.5f) * 0.4f;
+                col = (u + sh2) < 0.5f ? a : b;
+                if (hsh(band * 7 + 3) > 0.7f) col = mix(col, (band & 1) ? 0xff3b6b : 0x3bd5ff, 0.5f);
+            } else if (t == "rgb") {
+                uint32_t c0 = mix(a, b, std::clamp((u - 0.2f) / 0.6f, 0.f, 1.f));
+                uint32_t c1 = mix(a, b, std::clamp((u - 0.28f) / 0.6f, 0.f, 1.f)), c2 = mix(a, b, std::clamp((u - 0.12f) / 0.6f, 0.f, 1.f));
+                col = (c1 & 0xff0000) | (c0 & 0x00ff00) | (c2 & 0x0000ff);
+            } else if (t == "swirl") {
+                float dx = (u - 0.5f) * asp, dy = v - 0.5f, rr = std::sqrt(dx * dx + dy * dy);
+                float ang = std::atan2(dy, dx) + 5 * std::max(0.f, 0.6f - rr);
+                col = std::sin(ang * 2) > 0 ? a : b;
+            } else if (t == "light") {
+                float dx = (u - 0.35f) * asp, dy = v - 0.35f;
+                float g = std::exp(-(dx * dx + dy * dy) / 0.12f);
+                col = mix(mix(a, b, std::clamp((u - 0.2f) / 0.6f, 0.f, 1.f)), 0xffc070, g);
+            } else if (t == "blur") {
+                col = mix(a, b, std::clamp((u - 0.1f) / 0.8f, 0.f, 1.f));
+                col = mix(col, 0x7a7a90, 0.25f);
+            } else if (t == "zoom" || t == "zoom_out" || t == "zoom_blur" || t == "spin") col = mix(a, b, 0.5f);
+            else if (t == "crossfade") col = mix(a, b, std::clamp((u - 0.2f) / 0.6f, 0.f, 1.f));
+            else if (t == "whip_left" || t == "whip_right") {
+                float s = std::sin(v * 40) * 0.02f;
+                col = (u + s) < 0.5f ? a : b;
+                col = mix(col, mix(a, b, 0.5f), std::clamp(1 - std::fabs(u - 0.5f) * 5, 0.f, 1.f));
+            } else col = u < 0.5f ? a : b;
+            f.px[(size_t)y * w + x] = 0xFF000000u | col;
+        }
+        it = cache.emplace(key, std::move(f)).first;
     }
-    const wchar_t* glyph = t == "slide_left" ? L"←" : t == "slide_right" ? L"→" : t == "slide_up" ? L"↑" : t == "slide_down" ? L"↓"
-                         : t == "zoom" ? L"⤢" : t.rfind("wipe", 0) == 0 ? L"│" : L"";
-    if (*glyph) A.g.text(r, glyph, A.fTitle, 0xffffff, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    if (t == "zoom") A.g.round({(r.left + r.right) / 2 - S(14), (r.top + r.bottom) / 2 - S(9), (r.left + r.right) / 2 + S(14), (r.top + r.bottom) / 2 + S(9)}, (float)S(3), 0xffffff, 0.9f, (float)S(1.5f));
+    A.g.image(it->second, r.left, r.top);
+    const wchar_t* glyph = t == "slide_left" || t == "whip_left" ? L"←" : t == "slide_right" || t == "whip_right" ? L"→" : t == "slide_up" ? L"↑" : t == "slide_down" ? L"↓"
+                         : t == "zoom" ? L"⤢" : t == "spin" ? L"↻" : t == "zoom_blur" ? L"✺" : t == "wipe_right" ? L"│" : t == "wipe_left" ? L"│" : L"";
+    if (*glyph) A.g.text(r, glyph, t == "spin" || t == "zoom_blur" ? A.fSym : A.fTitle, 0xffffff, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+    if (t == "zoom") A.g.round({cx - S(14), cy - S(9), cx + S(14), cy + S(9)}, (float)S(3), 0xffffff, 0.9f, (float)S(1.5f));
+    if (t == "zoom_out") {
+        A.g.round({cx - S(18), cy - S(12), cx + S(18), cy + S(12)}, (float)S(3), 0xffffff, 0.35f, (float)S(1.5f));
+        A.g.round({cx - S(9), cy - S(6), cx + S(9), cy + S(6)}, (float)S(2), 0xffffff, 0.9f);
+    }
 }
 static void drawAnimPreview(RECT r, const std::string& t, bool out) {
     A.g.fill(r, C::panel3);
     int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
     if (t.empty()) { A.g.text(r, L"", A.fIcon, C::text3, DT_CENTER | DT_VCENTER | DT_SINGLELINE); return; }
     if (t == "typewriter") { A.g.text(r, L"Ab|", A.fTitle, C::accentHi, DT_CENTER | DT_VCENTER | DT_SINGLELINE); return; }
+    {
+        const wchar_t* g = t == "spin" ? L"↻" : t == "drop" ? L"⬇" : t == "circle" ? L"◯" : t == "diamond" ? L"◇" : t == "clock" ? L"◔" : t == "barn" ? L"◫" : nullptr;
+        if (g) { A.g.text(r, g, A.fSym, C::accentHi, DT_CENTER | DT_VCENTER | DT_SINGLELINE); return; }
+    }
     int s = S(12);
     float alpha = t == "fade" ? 0.5f : 1.f;
     int dx = t == "slide_right" ? S(8) : t == "slide_left" ? -S(8) : 0, dy = t == "slide_up" ? -S(6) : t == "slide_down" ? S(6) : 0;
@@ -1909,17 +2004,20 @@ static void drawLeft() {
         y += 2 * (chh + gap);
     } else if (A.leftTab == 3) {
         hint(x, y, w, L"Перетащите переход на стык двух клипов — он встанет сам. Щелчок — на стык, ближайший к курсору.", 34);
-        std::vector<std::pair<std::string, std::wstring>> tr = {{"", L"Нет"}, {"crossfade", L"Растворение"}, {"fade_black", L"Через чёрный"},
-            {"slide_left", L"Сдвиг влево"}, {"slide_right", L"Сдвиг вправо"}, {"slide_up", L"Сдвиг вверх"}, {"slide_down", L"Сдвиг вниз"},
-            {"wipe_right", L"Шторка →"}, {"wipe_left", L"Шторка ←"}, {"wipe_down", L"Шторка ↓"}, {"zoom", L"Зум"}};
         int cols = 3, gap = S(8), cw = (w - gap * (cols - 1)) / cols, chh = cw * 3 / 4 + S(22);
-        for (size_t i = 0; i < tr.size(); i++) {
-            int col = (int)(i % cols), row = (int)(i / cols);
-            RECT r{x + col * (cw + gap), y + row * (chh + gap), x + col * (cw + gap) + cw, y + row * (chh + gap) + chh};
-            std::string t = tr[i].first;
-            effectCard(r, "transition", t, tr[i].second, sc && sc->transition.type == t && isVisual(sc->type), [t](RECT pv) { drawTransPreview(pv, t); }, L"");
+        for (int g = 0; g < 4; g++) {
+            A.g.text({x, y, x + w, y + S(20)}, kTrGroups[g], A.fUIb, C::text); y += S(26);
+            std::vector<std::pair<std::string, std::wstring>> tr;
+            if (g == 0) tr.push_back({"", L"Нет"});
+            for (auto& d : transitionDefs()) if (d.group == g) tr.push_back({d.key, d.name});
+            for (size_t i = 0; i < tr.size(); i++) {
+                int col = (int)(i % cols), row = (int)(i / cols);
+                RECT r{x + col * (cw + gap), y + row * (chh + gap), x + col * (cw + gap) + cw, y + row * (chh + gap) + chh};
+                std::string t = tr[i].first;
+                effectCard(r, "transition", t, tr[i].second, sc && sc->transition.type == t && isVisual(sc->type), [t](RECT pv) { drawTransPreview(pv, t); }, L"");
+            }
+            y += (int)((tr.size() + cols - 1) / cols) * (chh + gap) + S(6);
         }
-        y += (int)((tr.size() + cols - 1) / cols) * (chh + gap);
     } else if (A.leftTab == 4) {
         hint(x, y, w, L"На клип — фильтр только для него. На пустое место таймлайна (или щелчок без выделения) — отдельная полоса-фильтр над видео, её можно растянуть.", 34);
         std::vector<std::pair<std::string, std::wstring>> fl = {{"", L"Оригинал"}, {"vivid", L"Ярко"}, {"warm", L"Тепло"}, {"cool", L"Холод"},
@@ -1962,24 +2060,26 @@ static void drawLeft() {
         y += (int)((fl.size() + cols - 1) / cols) * (chh + gap);
     } else if (A.leftTab == 6) {
         hint(x, y, w, L"Эффект — это клип на таймлайне: он действует на всё, что под ним. Щёлкните — добавится в позицию курсора, или перетащите.", 34);
-        std::vector<std::tuple<std::string, std::wstring, const wchar_t*>> fx = {
-            {"shake", L"Тряска", L"\u2248"}, {"zoom_pulse", L"Зум-удар", L"\u29BF"}, {"glitch", L"Глитч", L"\u2593"}, {"rgb_split", L"RGB-сдвиг", L"\u2261"},
-            {"vhs", L"VHS", L"\u25A4"}, {"flash", L"Вспышка", L"\u2600"}, {"blur", L"Размытие", L"\u25CC"}, {"pixelate", L"Пиксели", L"\u25A6"},
-            {"letterbox", L"Кинорамка", L"\u25AD"}, {"grain", L"Зерно", L"\u2234"}, {"vignette", L"Виньетка", L"\u25C9"}, {"invert", L"Негатив", L"\u25D1"},
-            {"mirror", L"Зеркало", L"\u25E7"}};
         int cols = 3, gap = S(8), cw = (w - gap * (cols - 1)) / cols, chh = S(78);
-        for (size_t i = 0; i < fx.size(); i++) {
-            int col = (int)(i % cols), row = (int)(i / cols);
-            RECT r{x + col * (cw + gap), y + row * (chh + gap), x + col * (cw + gap) + cw, y + row * (chh + gap) + chh};
-            std::string key = std::get<0>(fx[i]);
-            size_t id = hid("lib" + std::string("effect") + key);
-            A.g.round(r, (float)S(10), hovered(id) ? C::panel3 : C::panel2);
-            if (hovered(id)) A.g.round(r, (float)S(10), 0x9a6ad0, 1, (float)S(1.5f));
-            A.g.text({r.left, r.top + S(6), r.right, r.top + S(50)}, std::get<2>(fx[i]), A.fSym, 0xc9a6ff, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            A.g.text({r.left, r.bottom - S(24), r.right, r.bottom - S(4)}, std::get<1>(fx[i]), A.fSmall, C::text2, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            libItem(r, "effect", key, std::get<1>(fx[i]), [key](const MouseEv&) { dropOnTimeline("effect", key, -1, -1); }, nullptr, L"");
+        for (int g = 0; g < 4; g++) {
+            A.g.text({x, y, x + w, y + S(20)}, kFxGroups[g], A.fUIb, C::text); y += S(26);
+            int i = 0;
+            for (auto& d : effectDefs()) {
+                if (d.group != g) continue;
+                int col = i % cols, row = i / cols;
+                i++;
+                RECT r{x + col * (cw + gap), y + row * (chh + gap), x + col * (cw + gap) + cw, y + row * (chh + gap) + chh};
+                std::string key = d.key;
+                size_t id = hid("lib" + std::string("effect") + key);
+                float hv = tween(id, hovered(id) ? 1.f : 0.f, RLeft);
+                A.g.round(r, (float)S(10), mixc(C::panel2, C::panel3, hv));
+                if (hv > 0.01f) A.g.round(r, (float)S(10), 0x9a6ad0, hv, (float)S(1.5f));
+                A.g.text({r.left, r.top + S(6), r.right, r.top + S(50)}, d.glyph, A.fSym, 0xc9a6ff, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                A.g.text({r.left + S(2), r.bottom - S(24), r.right - S(2), r.bottom - S(4)}, d.name, A.fSmall, C::text2, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                libItem(r, "effect", key, d.name, [key](const MouseEv&) { dropOnTimeline("effect", key, -1, -1); }, nullptr, L"");
+            }
+            y += (i + cols - 1) / cols * (chh + gap) + S(6);
         }
-        y += (int)((fx.size() + cols - 1) / cols) * (chh + gap);
     } else if (A.leftTab == 7) {
         hint(x, y, w, L"Фигуры и стикеры: стрелки, рамки, выноски. Щёлкните или перетащите на таймлайн.", 20);
         std::vector<std::tuple<std::string, std::wstring, const wchar_t*>> sh = {
@@ -2005,7 +2105,8 @@ static void drawLeft() {
         for (int pass = 0; pass < 2; pass++) {
             A.g.text({x, y, x + w, y + S(20)}, pass == 0 ? L"Появление" : L"Исчезание", A.fUIb, C::text); y += S(28);
             std::vector<std::pair<std::string, std::wstring>> an = {{"", L"Нет"}, {"fade", L"Плавно"}, {"pop", L"Поп"}, {"zoom_in", L"Зум +"}, {"zoom_out", L"Зум −"},
-                {"slide_up", L"Вверх"}, {"slide_down", L"Вниз"}, {"slide_right", L"Вправо"}, {"slide_left", L"Влево"}, {"wipe", L"Шторка"}};
+                {"slide_up", L"Вверх"}, {"slide_down", L"Вниз"}, {"slide_right", L"Вправо"}, {"slide_left", L"Влево"}, {"wipe", L"Шторка"},
+                {"spin", L"Вращение"}, {"drop", L"Падение"}, {"circle", L"Круг"}, {"diamond", L"Ромб"}, {"clock", L"Часы"}, {"barn", L"Створки"}};
             if (pass == 0 && isText) an.push_back({"typewriter", L"Печать"});
             int cols = 4, gap = S(6), cw = (w - gap * (cols - 1)) / cols, chh = cw * 3 / 4 + S(22);
             const std::string kind = pass == 0 ? "anim_in" : "anim_out";
@@ -3075,9 +3176,17 @@ static void drawRight() {
             hint(x, y, w, L"Фильтр действует на всё, что под полосой на таймлайне. Цвет и LUT — во вкладке «Фильтр».", 34);
             fades();
         } else if (tab == "effect") {
-            sectionTitle(x, y, w, L"Эффект");
-            y += chips(R, x, y, w, {{"shake", L"Тряска"}, {"zoom_pulse", L"Зум-удар"}, {"glitch", L"Глитч"}, {"rgb_split", L"RGB-сдвиг"}, {"vhs", L"VHS"}, {"flash", L"Вспышка"}, {"blur", L"Размытие"}, {"pixelate", L"Пиксели"}, {"letterbox", L"Кинорамка"}, {"grain", L"Зерно"}, {"vignette", L"Виньетка"}, {"invert", L"Негатив"}, {"mirror", L"Зеркало"}}, cl->effect,
-                       [C2](const std::string& v) { if (Clip* c = C2()) { c->effect = v; commit(); } }, "fxk") + S(12);
+            {
+                // effects of the same group as the current one; the whole catalogue is in the Effects library
+                int grp = 0;
+                for (auto& d : effectDefs()) if (cl->effect == d.key) grp = d.group;
+                sectionTitle(x, y, w, std::wstring(L"Эффект · ") + kFxGroups[grp]);
+                std::vector<std::pair<std::string, std::wstring>> fx;
+                for (auto& d : effectDefs()) if (d.group == grp) fx.push_back({d.key, d.name});
+                y += chips(R, x, y, w, fx, cl->effect, [C2](const std::string& v) { if (Clip* c = C2()) { c->effect = v; commit(); } }, "fxk") + S(8);
+                button(R, {x, y, x + w, y + S(30)}, L"Все эффекты (28)…", L"", 0, [] { A.leftTab = 6; A.leftScroll = 0; A.leftTarget = 0; invalidate(1 << RLeft); }, "allfx");
+                y += S(42);
+            }
             slider(R, {x, y, x + w, y + S(40)}, L"Сила", cl->fxIntensity, 0, 1.5, 1, 0.5, [C2, liveOrCommit](double v, bool f) { if (Clip* c = C2()) { c->fxIntensity = v; liveOrCommit(f); } }); y += S(44);
             if (!cl->beatSync) { slider(R, {x, y, x + w, y + S(40)}, L"Скорость", cl->fxSpeed, 0.1, 4, 4, 1, [C2, liveOrCommit](double v, bool f) { if (Clip* c = C2()) { c->fxSpeed = v; liveOrCommit(f); } }); y += S(48); }
             A.g.fill({x, y, x + w, y + 1}, C::border); y += S(8);
@@ -3230,13 +3339,24 @@ static void drawRight() {
         } else if (tab == "anim") {
             sectionTitle(x, y, w, L"Переход перед клипом");
             if (!prevAdjacent(*cl)) hint(x, y, w, L"Переход появится, когда перед клипом на этой же дорожке будет вплотную стоять другой клип.", 34);
-            y += chips(R, x, y, w, {{"", L"Нет"}, {"crossfade", L"Растворение"}, {"fade_black", L"Через чёрный"}, {"slide_left", L"Сдвиг ←"}, {"slide_right", L"Сдвиг →"}, {"slide_up", L"Сдвиг ↑"}, {"wipe_right", L"Шторка"}, {"zoom", L"Зум"}}, cl->transition.type,
-                       [C2](const std::string& v) { if (Clip* c = C2()) applyEffect("transition", v, c->id); }, "trans") + S(10);
+            {
+                // the popular ones here; the full catalogue (with previews) is in the Transitions library
+                std::vector<std::pair<std::string, std::wstring>> tr = {{"", L"Нет"}};
+                for (const char* k : {"crossfade", "fade_black", "flash", "blur", "zoom_blur", "whip_left", "circle", "glitch"}) tr.push_back({k, transitionName(k)});
+                bool listed = false;
+                for (auto& o : tr) listed |= o.first == cl->transition.type;
+                if (!listed) tr.push_back({cl->transition.type, transitionName(cl->transition.type)});
+                y += chips(R, x, y, w, tr, cl->transition.type,
+                           [C2](const std::string& v) { if (Clip* c = C2()) applyEffect("transition", v, c->id); }, "trans") + S(8);
+                button(R, {x, y, x + w, y + S(30)}, L"Все переходы (32)…", L"", 0, [] { A.leftTab = 3; A.leftScroll = 0; A.leftTarget = 0; invalidate(1 << RLeft); }, "alltrans");
+                y += S(40);
+            }
             if (!cl->transition.type.empty()) {
                 slider(R, {x, y, x + w, y + S(40)}, L"Длительность перехода", cl->transition.dur, 0.1, 3, 2, 0.5, [C2, liveOrCommit](double v, bool f) { if (Clip* c = C2()) { c->transition.dur = std::round(v * 10) / 10; liveOrCommit(f); } });
                 y += S(48);
             }
-            std::vector<std::pair<std::string, std::wstring>> an = {{"", L"Нет"}, {"fade", L"Плавно"}, {"pop", L"Поп"}, {"zoom_in", L"Зум +"}, {"zoom_out", L"Зум −"}, {"slide_up", L"Снизу"}, {"slide_right", L"Слева"}, {"wipe", L"Шторка"}};
+            std::vector<std::pair<std::string, std::wstring>> an = {{"", L"Нет"}, {"fade", L"Плавно"}, {"pop", L"Поп"}, {"zoom_in", L"Зум +"}, {"zoom_out", L"Зум −"}, {"slide_up", L"Снизу"}, {"slide_right", L"Слева"}, {"wipe", L"Шторка"},
+                {"spin", L"Вращение"}, {"drop", L"Падение"}, {"circle", L"Круг"}, {"clock", L"Часы"}};
             auto an2 = an;
             if (cl->type == ClipType::Text) an.push_back({"typewriter", L"Печать"});
             sectionTitle(x, y, w, L"Анимация появления");

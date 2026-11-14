@@ -91,5 +91,7 @@ and `"follow":{"tracker","dx","dy","scale","ref"}`. Positions are computed live,
 
 Text clip fields: `text font size color bold italic align max_width bg stroke stroke_width shadow`.
 Animations (`anim_in`/`anim_out`): fade zoom_in zoom_out pop slide_up slide_down slide_left slide_right wipe typewriter.
-Transitions: crossfade fade_black slide_left/right/up/down wipe_left/right/up/down zoom.
+Transitions: crossfade fade_black fade_white flash blur zoom zoom_out zoom_blur spin slide_left/right/up/down
+whip_left/right wipe_left/right/up/down circle diamond heart clock barn blinds stripes squares glitch pixelate rgb
+swirl light. Effects: see `vedit schema` (28 kinds: shake, glitch, zoom_blur, old_film, snow, light_leak, ...).
 Filters: bw sepia vintage warm cool vivid fade dramatic; plus brightness/contrast/saturation.

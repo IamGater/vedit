@@ -6,6 +6,7 @@
 #include <vector>
 #include <memory>
 #include <array>
+#include <deque>
 #include <cmath>
 
 namespace ve {
@@ -171,7 +172,7 @@ bool clipFromJson(const Json& j, Clip& c, std::string& err);
 Json clipToJson(const Clip& c);
 
 // ---- resolved timeline: transitions & animation presets turned into envelopes ----
-enum class EnvKind { Opacity, Scale, DX, DY, WipeL, WipeR, WipeU, WipeD, Reveal, Volume };
+enum class EnvKind { Opacity, Scale, DX, DY, WipeL, WipeR, WipeU, WipeD, Reveal, Volume, Rot, Shape };
 struct Env { EnvKind kind; double t0, t1, v0, v1; Ease e = Ease::InOut; };
 
 struct Layer {
@@ -189,6 +190,7 @@ struct Layer {
     std::shared_ptr<std::vector<TrackPoint>> camPath;  // smoothed path for the camera
     std::shared_ptr<std::vector<std::array<float, 3>>> stabCorr;  // [t, dx, dy] stabilisation correction (normalised)
     double stabZoom = 1;
+    int shape = 0;  // transition reveal shape (see transitionCoverage), progress = env(Shape)
     double env(EnvKind k, double local) const;
 };
 
@@ -196,6 +198,7 @@ struct LayerState {  // evaluated properties at a point in time
     double x, y, scale, rotation, opacity, volume;
     double wipeL = 0, wipeR = 1, wipeT = 0, wipeB = 1;  // visible uv window
     double reveal = 1;
+    int shape = 0; double shapeP = 1;  // transition reveal shape and its progress (1 = fully shown)
     double srcTime;  // source time in seconds
 };
 
@@ -205,9 +208,15 @@ struct Timeline {
     double duration = 0;
     std::vector<double> beats;  // music beats on the timeline (seconds), when beat-synced effects exist
     double beatPeriod = 0.5;
+    std::shared_ptr<std::deque<Clip>> synth;  // effect layers made by transitions (blur, glitch, flash...)
     static Timeline build(const Project& p);
     static LayerState eval(const Layer& l, double t, int depth = 0);
 };
+
+// Transition reveal shapes: coverage (0..1) of the incoming clip at layer uv (0..1), progress p (0..1).
+// aspect = layer width / height. Shared by the renderer and the GUI previews.
+int transitionShape(const std::string& type);
+float transitionCoverage(int shape, float u, float v, float p, float aspect);
 
 // Displayed size (canvas px) of a visual layer at a given scale; false if unknown (e.g. text).
 bool layerDisplaySize(const Layer& l, double scale, double& dw, double& dh);
