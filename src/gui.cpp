@@ -2008,11 +2008,11 @@ static void drawLeft() {
             y += S(86);
         }
         RECT ab{x, y, x + w, y + S(56)};
-        size_t aid = hid("libtext0");
+        size_t aid = hid("libtextadd");  // not "0": that is the first style card below
         A.g.round(ab, (float)S(10), hovered(aid) ? C::panel4 : C::panel3);
         A.g.text({ab.left + S(16), ab.top, ab.right, ab.bottom}, L"Добавить текст", A.fTitle, C::text);
         A.g.text({ab.right - S(46), ab.top, ab.right - S(12), ab.bottom}, I::add, A.fIconL, C::accent, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        libItem(ab, "text", "0", L"Текст", [](const MouseEv&) { addTextPreset(1); }, nullptr, L"Добавит текст в позицию курсора. Можно перетащить на таймлайн");
+        libItem(ab, "text", "add", L"Текст", [](const MouseEv&) { addTextPreset(1); }, nullptr, L"Добавит текст в позицию курсора. Можно перетащить на таймлайн");
         y += S(68);
         A.g.text({x, y, x + w, y + S(20)}, L"Стили", A.fUIb, C::text); y += S(28);
         struct P { const wchar_t* sample; uint32_t col; int size; const wchar_t* font; bool box; bool stroke; };
@@ -2156,7 +2156,7 @@ static void drawLeft() {
             y += (int)((an.size() + cols - 1) / cols) * (chh + gap) + S(10);
         }
     }
-    A.leftContentH = y + A.leftScroll - y0 + S(20);
+    A.leftContentH = y - y0 + S(20);  // y0 already includes the scroll offset
     A.g.pop();
     A.leftViewH = body.bottom - body.top;
     {   // content got shorter (other tab, fewer items): pull the scroll back instead of showing emptiness
@@ -3594,7 +3594,7 @@ static void drawRight() {
         y += S(44);
     }
     if (!editShown) syncEdit(nullptr, {});
-    A.propContentH = (y + A.propScroll) - y0 + S(16);
+    A.propContentH = y - y0 + S(16);  // y0 already includes the scroll offset
     {   // content fades in when the selection or the tab changes
         std::string key = A.selId + "|" + A.rightTab;
         size_t fid = hid("rpfade");
@@ -3724,7 +3724,7 @@ void dropOnTimeline(const std::string& kind, const std::string& value, int mx, i
         commit();
         return;
     }
-    if (kind == "text") { addTextPreset(atoi(value.c_str()) == 0 ? 1 : atoi(value.c_str()), std::max(0.0, frameSnap(snapT(xToT(mx), "")))); return; }
+    if (kind == "text") { addTextPreset(value == "add" ? 1 : atoi(value.c_str()), std::max(0.0, frameSnap(snapT(xToT(mx), "")))); return; }
     if (kind == "transition") {
         Clip* b = findCut(mx, my, S(80));
         if (!b) { toast(L"Отпустите переход на стыке двух клипов", true); return; }
@@ -3940,7 +3940,7 @@ static void drawTimelineContent() {
         A.g.text(dz, L"Перетащите сюда видео и фото из медиатеки", A.fUI, C::text2, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
     if (!rows.empty()) {
-        A.tlContentH = rows.back().y + rows.back().h + A.scrollY - rows.front().y + S(12);
+        A.tlContentH = rows.back().y + rows.back().h - rows.front().y + S(6) + S(12);  // row y already include the scroll
         A.tlViewH = body.bottom - body.top;
         int mx = scrollMax(A.tlContentH, A.tlViewH);
         if (A.scrollY > mx) { A.scrollY = mx; A.tlYTarget = mx; }
@@ -4711,6 +4711,25 @@ static void paint(HDC hdc) {
     if (d & (1u << ROverlay)) u = {0, 0, A.W, A.H};
     else for (int r = 0; r < ROverlay; r++) if (d & (1u << r)) UnionRect(&u, &u, &A.rc[r]);
     if (!IsRectEmpty(&u)) BitBlt(hdc, u.left, u.top, u.right - u.left, u.bottom - u.top, A.g.dc, u.left, u.top, SRCCOPY);
+    // debug: one hover id on two different places = hovering one widget lights up the other too
+    static const bool dbgHits = getenv("VEDIT_DEBUG_HITS") != nullptr;
+    if (dbgHits) {
+        static FILE* hf = _wfopen((widen(tempDir()) + L"\\vedit_hits.log").c_str(), L"w");
+        static std::set<std::string> seen;
+        std::map<size_t, std::pair<int, RECT>> first;
+        for (int r = 0; r < RCount; r++) for (auto& hh : A.hits[r]) {
+            auto it = first.find(hh.id);
+            if (it == first.end()) { first[hh.id] = {r, hh.r}; continue; }
+            const RECT& a = it->second.second;
+            if (EqualRect(&a, &hh.r)) continue;
+            char b[512];
+            snprintf(b, sizeof b, "dup id %zx: region %d [%ld,%ld,%ld,%ld] and region %d [%ld,%ld,%ld,%ld] tip='%s' | left=%d right=%s sel=%s",
+                     hh.id, it->second.first, a.left, a.top, a.right, a.bottom, r, hh.r.left, hh.r.top, hh.r.right, hh.r.bottom,
+                     narrow(hh.tip).c_str(), A.leftTab, A.rightTab.c_str(), A.selId.c_str());
+            std::string key = std::to_string(hh.id) + A.rightTab + std::to_string(A.leftTab);
+            if (hf && seen.insert(key).second) { fprintf(hf, "%s\n", b); fflush(hf); }
+        }
+    }
     static const bool dbg = getenv("VEDIT_DEBUG_PAINT") != nullptr;
     if (dbg) {
         static FILE* lf = _wfopen((widen(tempDir()) + L"\\vedit_paint.log").c_str(), L"w");
