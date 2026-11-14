@@ -43,10 +43,10 @@ bool analyzeShake(const std::string& media, double t0, double t1, std::vector<st
                   const std::function<bool(double, const std::string&)>& progress, std::string& err) {
     mediaInit();
     MediaInfo mi = probeMedia(media);
-    if (!mi.ok || !mi.hasVideo || mi.isImage) { err = "стабилизация работает только для видео"; return false; }
+    if (!mi.ok || !mi.hasVideo || mi.isImage) { err = "stabilization only works for video"; return false; }
     const int N = 256;
     VideoDecoder dec;
-    if (!dec.open(media, 640, 640, 0)) { err = "не удалось открыть видео"; return false; }
+    if (!dec.open(media, 640, 640, 0)) { err = "could not open the video"; return false; }
     double fps = mi.fps > 1 ? mi.fps : 30;
     t1 = std::min(t1, mi.duration);
     int n = std::max(2, (int)std::floor((t1 - t0) * fps));
@@ -99,9 +99,9 @@ bool analyzeShake(const std::string& media, double t0, double t1, std::vector<st
         prevF.swap(cur);
         cur.assign((size_t)N * N, cpx(0));
         out.push_back({(float)(t0 + i / fps), (float)cx, (float)cy});  // frame START time: rendering at frame times hits samples exactly
-        if (progress && (i % 5) == 0 && !progress((double)i / n, "Анализ дрожания камеры")) { err = "cancelled"; return false; }
+        if (progress && (i % 5) == 0 && !progress((double)i / n, "Analyzing camera shake")) { err = "cancelled"; return false; }
     }
-    if (progress) progress(1, "Готово");
+    if (progress) progress(1, "Done");
     return out.size() > 2;
 }
 

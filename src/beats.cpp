@@ -91,9 +91,9 @@ bool analyzeBeats(const std::string& path, std::shared_ptr<const BeatInfo>& out,
     if (auto c = cachedBeats(path)) { out = c; return true; }
     mediaInit();
     MediaInfo mi = probeMedia(path);
-    if (!mi.ok || !mi.hasAudio) { err = "в файле нет звука"; return false; }
+    if (!mi.ok || !mi.hasAudio) { err = "no audio in file"; return false; }
     AudioDecoder dec;
-    if (!dec.open(path)) { err = "не удалось открыть звук"; return false; }
+    if (!dec.open(path)) { err = "could not open audio"; return false; }
     const int SR = 11025, HOP = 128, WIN = 1024;
     const double hopSec = (double)HOP / SR;
     double dur = std::min(mi.duration, 20 * 60.0);
@@ -108,7 +108,7 @@ bool analyzeBeats(const std::string& path, std::shared_ptr<const BeatInfo>& out,
         if (progress && !progress(0.4 * i / std::max<int64_t>(1, total))) { err = "cancelled"; return false; }
     }
     int frames = total > WIN ? (int)((total - WIN) / HOP) : 0;
-    if (frames < 32) { err = "звук слишком короткий для поиска ритма"; return false; }
+    if (frames < 32) { err = "audio is too short to detect a beat"; return false; }
     // 2) onset strength: positive log-spectral flux, 30 Hz .. 5 kHz
     std::vector<float> win(WIN), prev(WIN / 2 + 1, 0.f), on((size_t)frames, 0.f), lowOn((size_t)frames, 0.f);
     for (int i = 0; i < WIN; i++) win[i] = 0.5f - 0.5f * std::cos(2 * 3.14159265f * i / (WIN - 1));

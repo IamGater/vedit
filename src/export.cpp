@@ -72,19 +72,19 @@ std::string resolveEncoder(const ExportOptions& o, std::string& err) {
     if (o.transparent) {
         if (ext == "mov") return "prores_ks";
         if (ext == "webm") return "libvpx-vp9";
-        err = "прозрачный фон поддерживают только .mov (ProRes 4444) и .webm (VP9)";
+        err = "transparent background is only supported by .mov (ProRes 4444) and .webm (VP9)";
         return {};
     }
     std::string codec = o.codec.empty() ? (ext == "webm" ? "vp9" : "h264") : o.codec;
     if (codec == "h265") codec = "hevc";
-    if (ext == "webm" && codec != "vp9" && codec != "av1") { err = "в .webm можно только VP9 или AV1"; return {}; }
+    if (ext == "webm" && codec != "vp9" && codec != "av1") { err = ".webm only supports VP9 or AV1"; return {}; }
     if (codec == "vp9") return "libvpx-vp9";
     if (codec == "prores") return "prores_ks";
-    if (codec != "h264" && codec != "hevc" && codec != "av1") { err = "неизвестный кодек " + codec + " (h264, hevc, av1, prores, vp9)"; return {}; }
+    if (codec != "h264" && codec != "hevc" && codec != "av1") { err = "unknown codec " + codec + " (h264, hevc, av1, prores, vp9)"; return {}; }
     if (o.hw != "cpu") {
         std::string hw = hwEncoder(codec);
         if (!hw.empty()) return hw;
-        if (o.hw == "gpu") { err = "видеокарта не поддерживает аппаратное кодирование " + codec; return {}; }
+        if (o.hw == "gpu") { err = "the graphics card does not support hardware encoding " + codec; return {}; }
     }
     if (codec == "h264") return "libx264";
     if (codec == "hevc") return "libx265";
@@ -706,8 +706,8 @@ bool normalizeLoudness(Project& p, const std::string& id, double target, std::st
 bool freezeFrame(Project& p, const std::string& id, double t, double dur, std::string* newId, std::string& err) {
     int ti;
     Clip* c = p.findClip(id, &ti);
-    if (!c || c->type != ClipType::Video) { err = "стоп-кадр делается из видеоклипа"; return false; }
-    if (t < c->start - 1e-3 || t > c->end() + 1e-3) { err = "курсор вне клипа"; return false; }
+    if (!c || c->type != ClipType::Video) { err = "a freeze frame is made from a video clip"; return false; }
+    if (t < c->start - 1e-3 || t > c->end() + 1e-3) { err = "cursor is outside the clip"; return false; }
     double src = c->sourceAt(t - c->start);
     std::string secondId;
     if (t > c->start + 0.04 && t < c->end() - 0.04) { if (!split(p, id, t, &secondId, err)) return false; }
@@ -730,8 +730,8 @@ bool freezeFrame(Project& p, const std::string& id, double t, double dur, std::s
 
 bool detachAudio(Project& p, const std::string& id, std::string* newId, std::string& err) {
     Clip* c = p.findClip(id);
-    if (!c || c->type != ClipType::Video) { err = "нужен видеоклип"; return false; }
-    if (!probeMedia(p.mediaPath(*c)).hasAudio) { err = "в видео нет звука"; return false; }
+    if (!c || c->type != ClipType::Video) { err = "a video clip is required"; return false; }
+    if (!probeMedia(p.mediaPath(*c)).hasAudio) { err = "the video has no audio"; return false; }
     Clip a = *c;
     a.id = p.newClipId();
     a.type = ClipType::Audio;
@@ -756,7 +756,7 @@ bool detachAudio(Project& p, const std::string& id, std::string* newId, std::str
 
 bool speedPreset(Project& p, const std::string& id, const std::string& preset, std::string& err) {
     Clip* c = p.findClip(id);
-    if (!c || (c->type != ClipType::Video && c->type != ClipType::Audio)) { err = "нужен видео- или аудиоклип"; return false; }
+    if (!c || (c->type != ClipType::Video && c->type != ClipType::Audio)) { err = "a video or audio clip is required"; return false; }
     double D = c->duration;
     std::vector<std::pair<double, double>> k;  // (fraction of duration, speed)
     if (preset == "montage") k = {{0, 1.0}, {0.2, 2.5}, {0.4, 0.6}, {0.6, 2.5}, {0.8, 0.6}, {1, 1.5}};

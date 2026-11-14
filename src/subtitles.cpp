@@ -56,7 +56,7 @@ WhisperSetup findWhisper(const std::string& model) {
         s.vadCli = firstExisting({dirOf(cli) + "\\whisper-vad-speech-segments.exe"});
         break;
     }
-    if (s.cli.empty()) { s.error = "распознаватель речи не установлен (whisper-cli.exe). Запустите: vedit setup-whisper"; return s; }
+    if (s.cli.empty()) { s.error = "the speech recognizer is not installed (whisper-cli.exe). Run: vedit setup-whisper"; return s; }
     std::string md = s.dir + "\\models";
     s.vadModel = firstExisting({md + "\\ggml-silero-v5.1.2.bin"});
     if (!model.empty() && fileExists(model)) s.model = absPath(model);
@@ -76,7 +76,7 @@ WhisperSetup findWhisper(const std::string& model) {
             }
         }
     }
-    if (s.model.empty()) { s.error = "модель распознавания не найдена в " + md + ". Запустите: vedit setup-whisper"; return s; }
+    if (s.model.empty()) { s.error = "the recognition model was not found in " + md + ". Run: vedit setup-whisper"; return s; }
     s.dtwPreset = dtwPresetFor(s.model);
     s.ok = true;
     return s;
@@ -110,9 +110,9 @@ bool download(const std::string& url, const std::string& dst, const std::functio
     std::string tmp = dst + ".part";
     DeleteUrlCacheEntryW(widen(url).c_str());
     HRESULT hr = URLDownloadToFileW(nullptr, widen(url).c_str(), widen(tmp).c_str(), 0, &cb);
-    if (FAILED(hr)) { DeleteFileW(widen(tmp).c_str()); char b[64]; snprintf(b, sizeof b, "0x%08lx", (unsigned long)hr); err = "загрузка не удалась (" + std::string(b) + "): " + url; return false; }
+    if (FAILED(hr)) { DeleteFileW(widen(tmp).c_str()); char b[64]; snprintf(b, sizeof b, "0x%08lx", (unsigned long)hr); err = "download failed (" + std::string(b) + "): " + url; return false; }
     DeleteFileW(widen(dst).c_str());
-    if (!MoveFileW(widen(tmp).c_str(), widen(dst).c_str())) { err = "не удалось сохранить " + dst; return false; }
+    if (!MoveFileW(widen(tmp).c_str(), widen(dst).c_str())) { err = "could not save " + dst; return false; }
     return true;
 }
 }  // namespace
@@ -129,27 +129,27 @@ bool installWhisper(const std::string& model, const std::function<bool(double, c
         std::string asset = "whisper-blas-bin-x64.zip";
         std::string url = std::string("https://github.com/ggml-org/whisper.cpp/releases/download/") + WHISPER_BUILD + "/" + asset;
         std::string zip = root + "\\" + asset;
-        if (!download(url, zip, stage(0, 0.15, "Загрузка распознавателя речи"), err)) return false;
+        if (!download(url, zip, stage(0, 0.15, "Downloading the speech recognizer"), err)) return false;
         std::string out;
         int rc = runCapture("tar.exe -xf \"" + zip + "\" -C \"" + root + "\"", out);
         DeleteFileW(widen(zip).c_str());
-        if (rc != 0) { err = "не удалось распаковать архив: " + out; return false; }
+        if (rc != 0) { err = "could not unpack the archive: " + out; return false; }
     }
     std::string vad = root + "\\models\\ggml-silero-v5.1.2.bin";
-    if (!fileExists(vad) && !download("https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin", vad, stage(0.15, 0.02, "Загрузка детектора речи"), err)) return false;
+    if (!fileExists(vad) && !download("https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin", vad, stage(0.15, 0.02, "Downloading the speech detector"), err)) return false;
     std::string file = model == "turbo" ? "ggml-large-v3-turbo-q5_0.bin" : model == "base" ? "ggml-base.bin" : model == "tiny" ? "ggml-tiny.bin" : "ggml-small.bin";
     std::string dst = root + "\\models\\" + file;
-    if (!fileExists(dst) && !download("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/" + file, dst, stage(0.17, 0.83, "Загрузка модели " + file), err)) return false;
-    if (progress) progress(1.0, "Готово");
+    if (!fileExists(dst) && !download("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/" + file, dst, stage(0.17, 0.83, "Downloading the model " + file), err)) return false;
+    if (progress) progress(1.0, "Done");
     return true;
 }
 
 // ---------------- audio ----------------
 static bool extractAudio16k(const std::string& path, std::vector<float>& mono, std::string& err) {
     MediaInfo mi = probeMedia(path);
-    if (!mi.ok || !mi.hasAudio) { err = "в файле нет звука: " + path; return false; }
+    if (!mi.ok || !mi.hasAudio) { err = "no audio in file: " + path; return false; }
     AudioDecoder dec;
-    if (!dec.open(path)) { err = "не удалось открыть звук: " + path; return false; }
+    if (!dec.open(path)) { err = "could not open audio: " + path; return false; }
     const int R = 48000, N = R;  // read 1 s at 48 kHz, box-filter decimate by 3
     std::vector<float> buf((size_t)N * 2);
     int64_t total = (int64_t)(mi.duration * R);
@@ -280,9 +280,9 @@ static std::vector<SubWord> alignWords(const std::vector<RawWord>& words, const 
 // ---------------- transcription ----------------
 static bool parseWhisperJson(const std::string& path, std::vector<RawWord>& words, std::string& lang, std::string& err) {
     std::string text;
-    if (!readFile(path, text)) { err = "нет результата распознавания"; return false; }
+    if (!readFile(path, text)) { err = "no recognition result"; return false; }
     Json j;
-    if (!Json::parse(text, j, &err)) { err = "ошибка JSON распознавания: " + err; return false; }
+    if (!Json::parse(text, j, &err)) { err = "recognition JSON error: " + err; return false; }
     lang = j["result"].get("language", "");
     for (auto& seg : j["transcription"].items()) {
         for (auto& t : seg["tokens"].items()) {
@@ -339,15 +339,15 @@ bool transcribe(const std::string& mediaPath, const TranscribeOptions& o, std::v
             detectedLang = j.get("language", "");
             words.clear();
             for (auto& w : j["words"].items()) words.push_back({w[(size_t)2].str(), w[(size_t)0].num(), w[(size_t)1].num()});
-            prog(1, "Из кэша");
+            prog(1, "From cache");
             return true;
         }
     }
-    if (!prog(0.01, "Извлечение звука")) { err = "cancelled"; return false; }
+    if (!prog(0.01, "Extracting audio")) { err = "cancelled"; return false; }
     std::vector<float> pcm;
     if (!extractAudio16k(mediaPath, pcm, err)) return false;
     std::string wav = cdir + "\\" + key + ".wav";
-    if (!writeWav16(wav, pcm)) { err = "не удалось записать временный WAV"; return false; }
+    if (!writeWav16(wav, pcm)) { err = "could not write a temporary WAV"; return false; }
     if (getenv("VEDIT_KEEP_WAV")) fprintf(stderr, "[debug] wav=%s samples=%zu\n", wav.c_str(), pcm.size());
     std::vector<double> env = envelopeDb(pcm);
     pcm.clear(); pcm.shrink_to_fit();
@@ -355,7 +355,7 @@ bool transcribe(const std::string& mediaPath, const TranscribeOptions& o, std::v
     // speech segments (robust to music)
     std::vector<std::pair<double, double>> vad;
     if (!ws.vadCli.empty() && !ws.vadModel.empty()) {
-        prog(0.03, "Поиск речи");
+        prog(0.03, "Detecting speech");
         std::string cmd = "\"" + ws.vadCli + "\" -vm \"" + ws.vadModel + "\" -f \"" + wav + "\" -vsd 60 -vp 0 -vspd 50 -np";
         runStreaming(cmd, [&](const std::string& line) {
             double a, b;
@@ -376,14 +376,14 @@ bool transcribe(const std::string& mediaPath, const TranscribeOptions& o, std::v
         const char* p = strstr(line.c_str(), "progress =");
         if (p) {
             int pc = atoi(p + 10);
-            if (!prog(0.05 + 0.9 * pc / 100.0, "Распознавание речи")) { cancelled = true; return false; }
+            if (!prog(0.05 + 0.9 * pc / 100.0, "Speech recognition")) { cancelled = true; return false; }
         }
         if (line.find("error") != std::string::npos || line.find("failed") != std::string::npos) tail += line + "\n";
         return true;
     });
     if (!getenv("VEDIT_KEEP_WAV")) DeleteFileW(widen(wav).c_str());
     if (cancelled) { err = "cancelled"; return false; }
-    if (rc != 0) { err = "whisper завершился с ошибкой " + std::to_string(rc) + (tail.empty() ? "" : ": " + tail); return false; }
+    if (rc != 0) { err = "whisper finished with error " + std::to_string(rc) + (tail.empty() ? "" : ": " + tail); return false; }
     std::vector<RawWord> raw;
     if (!parseWhisperJson(outBase + ".json", raw, detectedLang, err)) return false;
     DeleteFileW(widen(outBase + ".json").c_str());
@@ -396,7 +396,7 @@ bool transcribe(const std::string& mediaPath, const TranscribeOptions& o, std::v
     for (auto& w : words) { Json e = Json::array(); e.push(std::round(w.start * 1000) / 1000); e.push(std::round(w.end * 1000) / 1000); e.push(w.text); arr.push(e); }
     c["words"] = arr;
     writeFileAtomic(cfile, c.dump(0));
-    prog(1, "Готово");
+    prog(1, "Done");
     return true;
 }
 
@@ -450,8 +450,8 @@ bool generateSubtitles(Project& p, const std::vector<std::string>& clipIds, cons
     if (!clipIds.empty()) {
         for (auto& id : clipIds) {
             const Clip* c = p.findClip(id);
-            if (!c) { err = "нет клипа '" + id + "'"; return false; }
-            if (c->type != ClipType::Video && c->type != ClipType::Audio) { err = "клип '" + id + "' без звука"; return false; }
+            if (!c) { err = "no clip '" + id + "'"; return false; }
+            if (c->type != ClipType::Video && c->type != ClipType::Audio) { err = "clip '" + id + "' has no audio"; return false; }
             srcs.push_back(c);
         }
     } else {
@@ -459,7 +459,7 @@ bool generateSubtitles(Project& p, const std::vector<std::string>& clipIds, cons
         if (srcs.empty())
             for (auto& t : p.tracks) if (t.audio && !t.muted) for (auto& c : t.clips) if (!c.mute) srcs.push_back(&c);
     }
-    if (srcs.empty()) { err = "на таймлайне нет клипов со звуком"; return false; }
+    if (srcs.empty()) { err = "there are no clips with audio on the timeline"; return false; }
     // transcribe each distinct media file once
     std::map<std::string, std::vector<SubWord>> byMedia;
     std::set<std::string> files;
@@ -532,7 +532,7 @@ bool generateSubtitles(Project& p, const std::vector<std::string>& clipIds, cons
     }
     p.sortClips();
     if (wordCount) *wordCount = n;
-    if (n == 0) { err = "речь не распознана"; return false; }
+    if (n == 0) { err = "speech not recognized"; return false; }
     return true;
 }
 

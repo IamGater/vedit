@@ -29,7 +29,7 @@ static bool modelOk() {
 
 bool mattingAvailable(std::string* err) {
     bool ok = fileExists(modelDir() + "\\onnxruntime.dll") && modelOk();
-    if (!ok && err) *err = "модель вырезания не установлена (vedit setup-cutout)";
+    if (!ok && err) *err = "the cut-out model is not installed (vedit setup-cutout)";
     return ok;
 }
 
@@ -39,11 +39,11 @@ bool installMatting(const std::function<bool(double, const std::string&)>& progr
         if (!installTracker(sub, err)) return false;
     }
     if (!modelOk()) {
-        auto fn = [&](double f) { return progress ? progress(0.2 + 0.8 * f, "Загрузка модели вырезания (~100 МБ)") : true; };
+        auto fn = [&](double f) { return progress ? progress(0.2 + 0.8 * f, "Downloading the cut-out model (~100 MB)") : true; };
         if (!downloadFile(RVM_URL, rvmPath(), fn, err)) return false;
-        if (!modelOk()) { err = "модель вырезания загрузилась не полностью, попробуйте ещё раз"; return false; }
+        if (!modelOk()) { err = "the cut-out model was not fully downloaded, try again"; return false; }
     }
-    if (progress) progress(1, "Готово");
+    if (progress) progress(1, "Done");
     return true;
 }
 
@@ -167,12 +167,12 @@ struct Rvm {
     bool init() {
         std::string dllPath = modelDir() + "\\onnxruntime.dll";
         dll = LoadLibraryExW(widen(dllPath).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-        if (!dll) { error = "не удалось загрузить onnxruntime.dll"; return false; }
+        if (!dll) { error = "could not load onnxruntime.dll"; return false; }
         using GetBase = const OrtApiBase*(ORT_API_CALL*)(void);
         auto getBase = (GetBase)GetProcAddress(dll, "OrtGetApiBase");
-        if (!getBase) { error = "onnxruntime.dll повреждён"; return false; }
+        if (!getBase) { error = "onnxruntime.dll is corrupted"; return false; }
         api = getBase()->GetApi(ORT_API_VERSION);
-        if (!api) { error = "несовместимая версия onnxruntime.dll"; return false; }
+        if (!api) { error = "incompatible version of onnxruntime.dll"; return false; }
         if (!check(api->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "vedit-matte", &env))) return false;
         OrtSessionOptions* so = nullptr;
         if (!check(api->CreateSessionOptions(&so))) return false;
@@ -228,15 +228,15 @@ bool analyzeMatte(const std::string& media, double t0, double t1,
     if (!mattingAvailable(&err)) return false;
     mediaInit();
     MediaInfo mi = probeMedia(media);
-    if (!mi.ok || !mi.hasVideo || mi.isImage) { err = "вырезание работает только для видео"; return false; }
+    if (!mi.ok || !mi.hasVideo || mi.isImage) { err = "cut-out only works for video"; return false; }
     double fps = mi.fps > 1 ? mi.fps : 30;
     t0 = std::clamp(t0, 0.0, mi.duration); t1 = std::clamp(t1, t0, mi.duration);
     int n = std::max(1, (int)std::ceil((t1 - t0) * fps - 1e-6));
     VideoDecoder dec;
-    if (!dec.open(media, 768, 768, 0)) { err = "не удалось открыть видео"; return false; }
+    if (!dec.open(media, 768, 768, 0)) { err = "could not open the video"; return false; }
     Rvm rvm;
-    if (progress && !progress(0, "Загрузка модели")) { err = "отменено"; return false; }
-    if (!rvm.init()) { err = "модель вырезания: " + rvm.error; return false; }
+    if (progress && !progress(0, "Downloading the model")) { err = "cancelled"; return false; }
+    if (!rvm.init()) { err = "cut-out model: " + rvm.error; return false; }
     // network input: the decoded frame resized to multiples of 16
     int W = 0, H = 0;
     std::vector<float> src, pha;
@@ -271,7 +271,7 @@ bool analyzeMatte(const std::string& media, double t0, double t1,
         float ratio = (float)std::min(1.0, 384.0 / std::max(W, H));
         int reps = i == 0 ? 3 : 1;  // let the recurrent state settle on the first frame
         for (int r = 0; r < reps; r++)
-            if (!rvm.run(src, W, H, ratio, pha)) { err = "модель вырезания: " + rvm.error; return false; }
+            if (!rvm.run(src, W, H, ratio, pha)) { err = "cut-out model: " + rvm.error; return false; }
         a8.resize(pha.size());
         for (size_t k = 0; k < pha.size(); k++) {
             int v = (int)std::lround(std::clamp(pha[k], 0.f, 1.f) * 255);
@@ -280,9 +280,9 @@ bool analyzeMatte(const std::string& media, double t0, double t1,
         std::string enc;
         rleEncode(a8.data(), a8.size(), enc);
         fresh[t] = std::move(enc);
-        if (progress && !progress((i + 1.0) / n, "Вырезание персонажа: кадр " + std::to_string(i + 1) + " из " + std::to_string(n))) { err = "отменено"; return false; }
+        if (progress && !progress((i + 1.0) / n, "Character cut-out: frame " + std::to_string(i + 1) + " of " + std::to_string(n))) { err = "cancelled"; return false; }
     }
-    if (fresh.empty()) { err = "не удалось прочитать кадры"; return false; }
+    if (fresh.empty()) { err = "could not read the frames"; return false; }
     // merge with frames analysed before (other parts of the file)
     std::string file = matteFile(media);
     std::map<double, std::string> all;
@@ -295,7 +295,7 @@ bool analyzeMatte(const std::string& media, double t0, double t1,
     m.w = W; m.h = H; m.fps = fps;
     uint32_t off = 0;
     for (auto& [t, d] : all) { m.frames.push_back({t, off, (uint32_t)d.size()}); m.data += d; off += (uint32_t)d.size(); }
-    if (!writeMatte(file, m)) { err = "не удалось сохранить маску"; return false; }
+    if (!writeMatte(file, m)) { err = "could not save the mask"; return false; }
     { std::lock_guard<std::mutex> lk(gMx); gCache.erase(media); }
     return true;
 }

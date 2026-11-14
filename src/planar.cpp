@@ -243,7 +243,7 @@ bool trackPlane(const std::string& media, double tAnchor, const double corners[8
                 std::vector<std::array<double, 9>>& out, const Progress& progress, std::string& err) {
     mediaInit();
     MediaInfo mi = probeMedia(media);
-    if (!mi.ok || !mi.hasVideo || mi.isImage) { err = "привязка к полу работает только с видео"; return false; }
+    if (!mi.ok || !mi.hasVideo || mi.isImage) { err = "floor pinning only works with video"; return false; }
     double fps = mi.fps > 1 ? mi.fps : 30;
     t0 = std::clamp(t0, 0.0, mi.duration); t1 = std::clamp(t1, t0, mi.duration);
     tAnchor = std::clamp(tAnchor, t0, t1);
@@ -251,7 +251,7 @@ bool trackPlane(const std::string& media, double tAnchor, const double corners[8
     auto timeOf = [&](int i) { return std::min(t1, t0 + (i + 0.5) / fps); };
     int ai = std::clamp((int)std::floor((tAnchor - t0) * fps), 0, n - 1);
     VideoDecoder dec;
-    if (!dec.open(media, 960, 960, 0)) { err = "не удалось открыть видео"; return false; }
+    if (!dec.open(media, 960, 960, 0)) { err = "could not open the video"; return false; }
     auto matte = loadMatte(media);
     std::vector<uint8_t> mbuf, person;
     auto personAt = [&](double t, int w, int h) -> const std::vector<uint8_t>* {
@@ -267,7 +267,7 @@ bool trackPlane(const std::string& media, double tAnchor, const double corners[8
     std::vector<char> filled(n, 0);
     std::mt19937 rng(12345);
     int done = 0;
-    auto report = [&] { return !progress || progress((double)++done / n, "Привязка к полу: кадр " + std::to_string(done) + " из " + std::to_string(n)); };
+    auto report = [&] { return !progress || progress((double)++done / n, "Floor pinning: frame " + std::to_string(done) + " of " + std::to_string(n)); };
     int W = 0, H = 0;
     auto put = [&](int i, const double q[8]) { filled[i] = 1; res[i][0] = timeOf(i); for (int k = 0; k < 4; k++) { res[i][1 + k * 2] = q[k * 2] / W; res[i][2 + k * 2] = q[k * 2 + 1] / H; } };
     // forward from the anchor
@@ -275,14 +275,14 @@ bool trackPlane(const std::string& media, double tAnchor, const double corners[8
     double q0[8], q[8];
     {
         const Frame* f = dec.frameAt(timeOf(ai));
-        if (!f || !f->valid()) { err = "не удалось прочитать кадр"; return false; }
+        if (!f || !f->valid()) { err = "could not read the frame"; return false; }
         W = f->w; H = f->h;
         for (int k = 0; k < 4; k++) { q0[k * 2] = corners[k * 2] * W; q0[k * 2 + 1] = corners[k * 2 + 1] * H; }
         buildPyr(*f, A);
     }
     std::copy(q0, q0 + 8, q);
     put(ai, q);
-    if (!report()) { err = "отменено"; return false; }
+    if (!report()) { err = "cancelled"; return false; }
     for (int i = ai + 1; i < n; i++) {
         const Frame* f = dec.frameAt(timeOf(i));
         if (!f || !f->valid()) break;
@@ -290,7 +290,7 @@ bool trackPlane(const std::string& media, double tAnchor, const double corners[8
         step(A, B, personAt(timeOf(i - 1), W, H), q, rng);
         put(i, q);
         std::swap(A, B);
-        if (!report()) { err = "отменено"; return false; }
+        if (!report()) { err = "cancelled"; return false; }
     }
     // backward in chunks (decoding is forward-only, so read a chunk, then walk it in reverse)
     std::copy(q0, q0 + 8, q);
@@ -301,13 +301,13 @@ bool trackPlane(const std::string& media, double tAnchor, const double corners[8
         std::vector<Pyr> chunk(hi - lo + 1);
         for (int i = lo; i <= hi; i++) {
             const Frame* f = dec.frameAt(timeOf(i));
-            if (!f || !f->valid()) { err = "не удалось прочитать кадр"; return false; }
+            if (!f || !f->valid()) { err = "could not read the frame"; return false; }
             buildPyr(*f, chunk[i - lo]);
         }
         for (int i = hi - 1; i >= lo; i--) {
             step(chunk[i + 1 - lo], chunk[i - lo], personAt(timeOf(i + 1), W, H), q, rng);
             put(i, q);
-            if (!report()) { err = "отменено"; return false; }
+            if (!report()) { err = "cancelled"; return false; }
         }
         hi = lo;
     }
@@ -351,15 +351,15 @@ static const Layer* layerOf(const Timeline& tl, const std::string& id) {
 
 bool pinFollowVideo(Project& p, const std::string& pinId, const std::string& videoId, double at, const Progress& progress, std::string& err) {
     Clip* pc = p.findClip(pinId);
-    if (!pc || !pc->pin.on) { err = "сначала включите перспективу у клипа"; return false; }
+    if (!pc || !pc->pin.on) { err = "first enable perspective on the clip"; return false; }
     const Clip* vc = videoId.empty() ? videoUnder(p, *pc, at) : p.findClip(videoId);
-    if (!vc || vc->type != ClipType::Video) { err = "под клипом нет видео, к полу которого можно привязать"; return false; }
+    if (!vc || vc->type != ClipType::Video) { err = "there is no video under the clip whose floor can be tracked"; return false; }
     double T0 = std::max(pc->start, vc->start), T1 = std::min(pc->end(), vc->end());
-    if (T1 - T0 < 0.05) { err = "клип и видео не пересекаются по времени"; return false; }
+    if (T1 - T0 < 0.05) { err = "the clip and the video do not overlap in time"; return false; }
     at = std::clamp(at, T0, T1 - 1e-3);
     Timeline tl = Timeline::build(p);
     const Layer* VL = layerOf(tl, vc->id);
-    if (!VL) { err = "видео скрыто"; return false; }
+    if (!VL) { err = "the video is hidden"; return false; }
     double cw = p.settings.width, ch = p.settings.height;
     // corners at `at`: canvas -> source uv of the video
     double q[8], src[8];
@@ -375,7 +375,7 @@ bool pinFollowVideo(Project& p, const std::string& pinId, const std::string& vid
     pc = p.findClip(pinId); vc = p.findClip(vid);
     tl = Timeline::build(p);
     VL = layerOf(tl, vid);
-    if (!pc || !vc || !VL) { err = "клип удалён во время анализа"; return false; }
+    if (!pc || !vc || !VL) { err = "the clip was deleted during analysis"; return false; }
     std::vector<std::array<double, 9>> keys;
     for (auto& r : tr) {
         double T = vc->start + vc->localOf(r[0]);
@@ -391,7 +391,7 @@ bool pinFollowVideo(Project& p, const std::string& pinId, const std::string& vid
         keys.push_back(k);
     }
     std::sort(keys.begin(), keys.end(), [](auto& a, auto& b) { return a[0] < b[0]; });
-    if (keys.empty()) { err = "не удалось отследить"; return false; }
+    if (keys.empty()) { err = "could not track"; return false; }
     pc->pin.keys = keys;
     return true;
 }
@@ -399,16 +399,16 @@ bool pinFollowVideo(Project& p, const std::string& pinId, const std::string& vid
 bool makeOccluder(Project& p, const std::string& overId, const std::string& videoId, std::string& newId, std::string& err) {
     int ti = -1;
     Clip* oc = p.findClip(overId, &ti);
-    if (!oc) { err = "нет клипа " + overId; return false; }
+    if (!oc) { err = "no clip " + overId; return false; }
     const Clip* vc = videoId.empty() ? nullptr : p.findClip(videoId);
     if (!vc) {
         // the video under the middle of the overlay (or any overlapping one)
         vc = videoUnder(p, *oc, oc->start + oc->duration / 2);
         if (!vc) for (double f : {0.05, 0.95}) if (!vc) vc = videoUnder(p, *oc, oc->start + oc->duration * f);
     }
-    if (!vc || vc->type != ClipType::Video) { err = "под клипом нет видео с персонажем"; return false; }
+    if (!vc || vc->type != ClipType::Video) { err = "there is no video with a character under the clip"; return false; }
     double T0 = std::max(oc->start, vc->start), T1 = std::min(oc->end(), vc->end());
-    if (T1 - T0 < 0.05) { err = "клип и видео не пересекаются по времени"; return false; }
+    if (T1 - T0 < 0.05) { err = "the clip and the video do not overlap in time"; return false; }
     Clip cp = *vc;
     cp.id = p.newClipId();
     cp.start = T0;
@@ -420,7 +420,7 @@ bool makeOccluder(Project& p, const std::string& overId, const std::string& vide
     cp.fadeIn = cp.fadeOut = 0;
     cp.bgFill.clear(); cp.maskType.clear(); cp.pin = {};
     cp.group.clear();
-    cp.note = "персонаж поверх " + overId;
+    cp.note = "character in front of " + overId;
     cp.cutoutOf = vc->id;  // stays in sync with the original (position, crop, colour, timing)
     if (vc->speedCurve.animated()) {
         // speed ramps are mapped from the clip head: copy the whole clip unchanged

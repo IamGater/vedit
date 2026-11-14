@@ -44,14 +44,14 @@ struct Ort {
     }
     bool init() {
         std::string dllPath = trackerDir() + "\\onnxruntime.dll", model = trackerDir() + "\\vittrack.onnx";
-        if (!fileExists(dllPath) || !fileExists(model)) { error = "трекер не установлен (нужны tracker\\onnxruntime.dll и vittrack.onnx). Запустите: vedit setup-tracker"; return false; }
+        if (!fileExists(dllPath) || !fileExists(model)) { error = "the tracker is not installed (tracker\\onnxruntime.dll and vittrack.onnx are required). Run: vedit setup-tracker"; return false; }
         dll = LoadLibraryExW(widen(dllPath).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-        if (!dll) { error = "не удалось загрузить onnxruntime.dll"; return false; }
+        if (!dll) { error = "could not load onnxruntime.dll"; return false; }
         using GetBase = const OrtApiBase*(ORT_API_CALL*)(void);
         auto getBase = (GetBase)GetProcAddress(dll, "OrtGetApiBase");
-        if (!getBase) { error = "onnxruntime.dll повреждён"; return false; }
+        if (!getBase) { error = "onnxruntime.dll is corrupted"; return false; }
         api = getBase()->GetApi(ORT_API_VERSION);
-        if (!api) { error = "несовместимая версия onnxruntime.dll"; return false; }
+        if (!api) { error = "incompatible version of onnxruntime.dll"; return false; }
         if (!check(api->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "vedit", &env))) return false;
         OrtSessionOptions* so = nullptr;
         if (!check(api->CreateSessionOptions(&so))) return false;
@@ -94,7 +94,7 @@ struct Ort {
 
 bool trackerAvailable(std::string* err) {
     bool ok = fileExists(trackerDir() + "\\onnxruntime.dll") && fileExists(trackerDir() + "\\vittrack.onnx");
-    if (!ok && err) *err = "трекер не установлен";
+    if (!ok && err) *err = "the tracker is not installed";
     return ok;
 }
 
@@ -121,7 +121,7 @@ bool dl(const std::string& url, const std::string& dst, std::function<bool(doubl
     DeleteUrlCacheEntryW(widen(url).c_str());
     std::string tmp = dst + ".part";
     HRESULT hr = URLDownloadToFileW(nullptr, widen(url).c_str(), widen(tmp).c_str(), 0, &cb);
-    if (FAILED(hr)) { DeleteFileW(widen(tmp).c_str()); err = "загрузка не удалась: " + url; return false; }
+    if (FAILED(hr)) { DeleteFileW(widen(tmp).c_str()); err = "download failed: " + url; return false; }
     DeleteFileW(widen(dst).c_str());
     return MoveFileW(widen(tmp).c_str(), widen(dst).c_str()) != 0;
 }
@@ -132,17 +132,17 @@ bool installTracker(const std::function<bool(double, const std::string&)>& progr
     std::string dir = trackerDir();
     CreateDirectoryW(widen(dir).c_str(), nullptr);
     auto st = [&](double a, double b, const std::string& s) { return [=](double f) { return progress ? progress(a + b * f, s) : true; }; };
-    if (!fileExists(dir + "\\vittrack.onnx") && !dl(MODEL_URL, dir + "\\vittrack.onnx", st(0, 0.05, "Загрузка модели трекинга"), err)) return false;
+    if (!fileExists(dir + "\\vittrack.onnx") && !dl(MODEL_URL, dir + "\\vittrack.onnx", st(0, 0.05, "Downloading the tracking model"), err)) return false;
     if (!fileExists(dir + "\\onnxruntime.dll")) {
         std::string name = std::string("onnxruntime-win-x64-") + ORT_VERSION;
         std::string zip = dir + "\\ort.zip";
-        if (!dl("https://github.com/microsoft/onnxruntime/releases/download/v" + std::string(ORT_VERSION) + "/" + name + ".zip", zip, st(0.05, 0.9, "Загрузка ONNX Runtime"), err)) return false;
+        if (!dl("https://github.com/microsoft/onnxruntime/releases/download/v" + std::string(ORT_VERSION) + "/" + name + ".zip", zip, st(0.05, 0.9, "Downloading ONNX Runtime"), err)) return false;
         std::string out;
         int rc = runCapture("tar.exe -xf \"" + zip + "\" -C \"" + dir + "\" --strip-components=2 \"" + name + "/lib/onnxruntime.dll\"", out);
         DeleteFileW(widen(zip).c_str());
-        if (rc != 0 || !fileExists(dir + "\\onnxruntime.dll")) { err = "не удалось распаковать onnxruntime: " + out; return false; }
+        if (rc != 0 || !fileExists(dir + "\\onnxruntime.dll")) { err = "could not unpack onnxruntime: " + out; return false; }
     }
-    if (progress) progress(1, "Готово");
+    if (progress) progress(1, "Done");
     return true;
 }
 
@@ -383,9 +383,9 @@ bool runDir(Frames& F, Vit& vit, const Params& P, int from, int to, Box b0, std:
 bool trackObject(const std::string& media, const std::vector<TrackAnchor>& anchorsIn, double t0, double t1,
                  std::vector<TrackPoint>& outPts, const std::function<bool(double, const std::string&)>& progress, std::string& err) {
     mediaInit();
-    if (anchorsIn.empty()) { err = "нет выделения объекта"; return false; }
+    if (anchorsIn.empty()) { err = "no object selection"; return false; }
     MediaInfo mi = probeMedia(media);
-    if (!mi.ok || !mi.hasVideo || mi.isImage) { err = "отслеживание работает только для видео"; return false; }
+    if (!mi.ok || !mi.hasVideo || mi.isImage) { err = "tracking only works for video"; return false; }
     Ort ort;
     if (!ort.init()) { err = ort.error; return false; }
     // analysis resolution: aim for ~96 px object size, between 480 and 1280 px wide
@@ -400,9 +400,9 @@ bool trackObject(const std::string& media, const std::vector<TrackAnchor>& ancho
     double t1c = std::min(t1, mi.duration);
     F.n = std::max(1, (int)std::floor((t1c - F.t0) * F.fps));
     int aw = std::max(64, (int)(mi.width * scale)) & ~1, ah = std::max(64, (int)(mi.height * scale)) & ~1;
-    if (!F.open(media, aw, ah)) { err = "не удалось открыть видео"; return false; }
+    if (!F.open(media, aw, ah)) { err = "could not open the video"; return false; }
     Img probe;
-    if (!F.get(0, false, probe)) { err = "не удалось декодировать кадр"; return false; }
+    if (!F.get(0, false, probe)) { err = "could not decode the frame"; return false; }
     F.aw = probe.w; F.ah = probe.h;
     auto toPx = [&](const TrackBox& b) { return Box{b.cx * F.aw, b.cy * F.ah, std::max(4.0, b.w * F.aw), std::max(4.0, b.h * F.ah)}; };
     // anchors -> frame indices
@@ -417,7 +417,7 @@ bool trackObject(const std::string& media, const std::vector<TrackAnchor>& ancho
     Vit vit{&ort};
     for (auto& a : anchors) {  // template bank: every anchor's look (the user may outline on a bad frame)
         Img aim;
-        if (!F.get(a.first, false, aim)) { err = "не удалось декодировать кадр"; return false; }
+        if (!F.get(a.first, false, aim)) { err = "could not decode the frame"; return false; }
         vit.addTemplate(aim, a.second);
     }
     vit.finishBank();
@@ -429,7 +429,7 @@ bool trackObject(const std::string& media, const std::vector<TrackAnchor>& ancho
     bool cancelled = false;
     Prog prog = [&](int) {
         done++;
-        if (progress && (done % 4) == 0 && !progress(std::min(0.99, (double)done / std::max(1LL, total)), "Отслеживание объекта")) { cancelled = true; return false; }
+        if (progress && (done % 4) == 0 && !progress(std::min(0.99, (double)done / std::max(1LL, total)), "Object tracking")) { cancelled = true; return false; }
         return true;
     };
     std::vector<Res> fused(F.n, Res{anchors.front().second, -1});
@@ -445,7 +445,7 @@ bool trackObject(const std::string& media, const std::vector<TrackAnchor>& ancho
     std::vector<Res> a, b;
     // before first anchor: backward
     if (anchors.front().first > 0) {
-        if (!runDir(F, vit, P, anchors.front().first, 0, anchors.front().second, a, prog)) { err = cancelled ? "cancelled" : "ошибка трекинга: " + ort.error; return false; }
+        if (!runDir(F, vit, P, anchors.front().first, 0, anchors.front().second, a, prog)) { err = cancelled ? "cancelled" : "tracking error: " + ort.error; return false; }
         for (int i = 0; i <= anchors.front().first; i++) fused[i] = a[i];
     }
     // between anchors: forward + backward, fused
@@ -453,7 +453,7 @@ bool trackObject(const std::string& media, const std::vector<TrackAnchor>& ancho
         int i0 = anchors[k].first, i1 = anchors[k + 1].first;
         double vx0, vy0; velBefore(i0, vx0, vy0);
         if (!runDir(F, vit, P, i0, i1, anchors[k].second, a, prog, vx0, vy0) || !runDir(F, vit, P, i1, i0, anchors[k + 1].second, b, prog)) {
-            err = cancelled ? "cancelled" : "ошибка трекинга: " + ort.error; return false;
+            err = cancelled ? "cancelled" : "tracking error: " + ort.error; return false;
         }
         // The true path starts at anchor k (forward pass a is right there) and ends at anchor k+1 (backward
         // pass b). Where they disagree one of them followed something else: switch from a to b once, at the
@@ -481,7 +481,7 @@ bool trackObject(const std::string& media, const std::vector<TrackAnchor>& ancho
     // after last anchor: forward
     if (anchors.back().first < F.n - 1) {
         double vx0, vy0; velBefore(anchors.back().first, vx0, vy0);
-        if (!runDir(F, vit, P, anchors.back().first, F.n - 1, anchors.back().second, a, prog, vx0, vy0)) { err = cancelled ? "cancelled" : "ошибка трекинга: " + ort.error; return false; }
+        if (!runDir(F, vit, P, anchors.back().first, F.n - 1, anchors.back().second, a, prog, vx0, vy0)) { err = cancelled ? "cancelled" : "tracking error: " + ort.error; return false; }
         for (int i = anchors.back().first; i < F.n; i++) fused[i] = a[i];
     }
     if (getenv("VEDIT_TRACK_RAW")) {  // diagnostics: unprocessed per-frame results
@@ -538,13 +538,13 @@ bool trackObject(const std::string& media, const std::vector<TrackAnchor>& ancho
         tp.conf = (float)std::max(0.0, fused[i].s);
         outPts.push_back(tp);
     }
-    if (progress) progress(1, "Готово");
+    if (progress) progress(1, "Done");
     return true;
 }
 
 bool runProjectTrack(Project& p, const std::string& trackId, const std::function<bool(double, const std::string&)>& progress, std::string& err) {
     ObjTrack* o = p.findObjTrack(trackId);
-    if (!o) { err = "нет трекера '" + trackId + "'"; return false; }
+    if (!o) { err = "no tracker '" + trackId + "'"; return false; }
     const Clip* c = p.findClip(o->clip);
     std::string src = c ? c->src : o->src;
     // the source range covers every clip of this media (the tracked clip may have been split or cut)
@@ -555,7 +555,7 @@ bool runProjectTrack(Project& p, const std::string& trackId, const std::function
         s0 = std::min({s0, x.sourceAt(0), x.sourceAt(x.duration)});
         s1 = std::max({s1, x.sourceAt(0), x.sourceAt(x.duration)});
     }
-    if (!c || c->type != ClipType::Video) { err = "клип трекера не найден или не видео"; return false; }
+    if (!c || c->type != ClipType::Video) { err = "the tracker clip was not found or is not a video"; return false; }
     std::vector<TrackPoint> pts;
     if (!trackObject(p.mediaPath(*c), o->anchors, s0, s1, pts, progress, err)) return false;
     o = p.findObjTrack(trackId);

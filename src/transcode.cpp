@@ -14,7 +14,7 @@ static std::string q(const std::string& s) { return "\"" + s + "\""; }
 // Runs ffmpeg with -progress on stdout; duration comes from the banner ("Duration: 00:01:02.50").
 static bool runFF(const std::string& args, const std::string& out, const std::string& stage, const TranscodeProgress& progress, std::string& err) {
     std::string ff = findTool("ffmpeg");
-    if (ff.empty()) { err = "нужен ffmpeg.exe (рядом с vedit.exe или в PATH)"; return false; }
+    if (ff.empty()) { err = "ffmpeg.exe is required (next to vedit.exe or in PATH)"; return false; }
     std::string tmp = out + ".part.mp4";
     DeleteFileW(widen(tmp).c_str());
     std::string cmd = q(ff) + " -y -hide_banner -nostats -progress pipe:1 " + args + " " + q(tmp);
@@ -35,8 +35,8 @@ static bool runFF(const std::string& args, const std::string& out, const std::st
         return true;
     });
     if (cancelled) { DeleteFileW(widen(tmp).c_str()); err = "cancelled"; return false; }
-    if (rc != 0 || !fileExists(tmp)) { DeleteFileW(widen(tmp).c_str()); err = "ffmpeg не смог перекодировать файл:\n" + tail; return false; }
-    if (!MoveFileExW(widen(tmp).c_str(), widen(out).c_str(), MOVEFILE_REPLACE_EXISTING)) { err = "не удалось записать " + out; return false; }
+    if (rc != 0 || !fileExists(tmp)) { DeleteFileW(widen(tmp).c_str()); err = "ffmpeg could not re-encode the file:\n" + tail; return false; }
+    if (!MoveFileExW(widen(tmp).c_str(), widen(out).c_str(), MOVEFILE_REPLACE_EXISTING)) { err = "could not write " + out; return false; }
     if (progress) progress(1, stage);
     return true;
 }
@@ -46,12 +46,12 @@ bool makeCompat(const std::string& src, const TranscodeProgress& progress, std::
     std::string enc = hwEncoder("h264");
     std::string v = enc.empty() ? "-c:v libx264 -preset fast -crf 16" : "-c:v " + enc + (enc.find("nvenc") != std::string::npos ? " -preset p5 -rc vbr -cq 17 -b:v 0" : " -global_quality 18");
     std::string args = "-i " + q(src) + " -map 0:v:0? -map 0:a:0? " + v + " -pix_fmt yuv420p -fps_mode passthrough -c:a aac -b:a 256k -movflags +faststart";
-    bool ok = runFF(args, compatPath(src), "Конвертация " + fileName(src), progress, err);
+    bool ok = runFF(args, compatPath(src), "Converting " + fileName(src), progress, err);
     if (!ok && !enc.empty() && err != "cancelled") {  // hardware encoder refused this input: CPU
         args = "-i " + q(src) + " -map 0:v:0? -map 0:a:0? -c:v libx264 -preset fast -crf 16 -pix_fmt yuv420p -fps_mode passthrough -c:a aac -b:a 256k -movflags +faststart";
-        ok = runFF(args, compatPath(src), "Конвертация " + fileName(src), progress, err);
+        ok = runFF(args, compatPath(src), "Converting " + fileName(src), progress, err);
     }
-    if (ok && probeMedia(src).ok == false) { err = "после конвертации файл всё равно не читается"; return false; }
+    if (ok && probeMedia(src).ok == false) { err = "the file is still unreadable after conversion"; return false; }
     return ok;
 }
 
@@ -68,7 +68,7 @@ bool makeProxy(const std::string& src, const TranscodeProgress& progress, std::s
     // all-I-ish short GOP, no B-frames: instant seeking while scrubbing; passthrough keeps the timing identical
     std::string args = "-hwaccel auto -i " + q(in) + " -map 0:v:0 -an -vf \"scale=w='min(1280,iw)':h='min(1280,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2\""
                        " -c:v libx264 -preset veryfast -tune fastdecode -crf 23 -g 10 -bf 0 -pix_fmt yuv420p -fps_mode passthrough";
-    return runFF(args, proxyPath(src), "Прокси " + fileName(src), progress, err);
+    return runFF(args, proxyPath(src), "Proxy " + fileName(src), progress, err);
 }
 
 bool prepareMedia(const std::string& src, bool proxies, const TranscodeProgress& progress, std::string& err) {
