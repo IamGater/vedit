@@ -1,5 +1,6 @@
 bin/
 build/
+backup/ui-v1
 *.obj
 *.pdb
 *.ilk
