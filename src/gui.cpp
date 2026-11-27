@@ -4486,8 +4486,24 @@ static void drawSubPanel() {
 }
 
 // ======================= overlay: export dialog, popup menu, drag ghost, tooltip =======================
+static float gHomeT = 0;  // 1 = start screen fully shown, 0 = editor; in between = cross-fade
 static void drawOverlay() {
-    if (A.home) { drawHome(); }
+    if (A.home || gHomeT > 0.f) {
+        bool blend = gHomeT < 1.f;
+        std::vector<uint32_t> snap;  // the editor, already drawn underneath
+        if (blend) snap.assign(A.g.px, A.g.px + (size_t)A.g.w * A.g.h);
+        drawHome();
+        if (!A.home) A.hits[ROverlay].clear();  // fading out: not clickable
+        if (blend) {
+            int t = (int)(gHomeT * 256), n = (int)snap.size();
+            for (int i = 0; i < n; i++) {
+                uint32_t a = snap[i], b = A.g.px[i];
+                uint32_t rb = (((a & 0xFF00FF) * (256 - t) + (b & 0xFF00FF) * t) >> 8) & 0xFF00FF;
+                uint32_t g = (((a & 0x00FF00) * (256 - t) + (b & 0x00FF00) * t) >> 8) & 0x00FF00;
+                A.g.px[i] = rb | g;
+            }
+        }
+    }
     bool modal = A.exportPanel || A.exporting || A.exDone || A.subPanel;
     if (A.edit && modal && IsWindowVisible(A.edit)) { ShowWindow(A.edit, SW_HIDE); A.editClipId.clear(); }
     if (A.trkRunning && !A.home) {
@@ -4735,7 +4751,10 @@ static void paint(HDC hdc) {
     unsigned d = A.dirty;
     if (A.exportPanel || A.exporting || A.exDone || A.subPanel || A.trkRunning || A.recState) d = 0xFF;  // dimmed overlays cover every region
     if (A.popup || A.tipShow || (A.drag.mode == 5 && A.drag.moved)) d |= 1u << ROverlay;  // floating layers stay on top
-    if (A.home) {  // start screen covers the editor
+    gHomeT = tween(hid("homefade"), A.home ? 1.f : 0.f, ROverlay, 0.035f);
+    bool homeFade = gHomeT > 0.f && gHomeT < 1.f;
+    if (homeFade) { d = 0xFF; A.animMask |= 0xFF; }  // editor and start screen are both visible: redraw all
+    else if (A.home) {  // start screen covers the editor
         d = 1u << ROverlay;
         for (int r = 0; r < ROverlay; r++) A.hits[r].clear();
     }
@@ -4755,6 +4774,7 @@ static void paint(HDC hdc) {
         regMs[r] = (nowSec() - pt0) * 1000;
         A.g.reset();
     }
+    if (A.home && homeFade) for (int r = 0; r < ROverlay; r++) A.hits[r].clear();
     A.dirty = 0;
     A.modalPrev = A.exportPanel || A.exporting || A.exDone || A.subPanel;
     if (nowSec() - A.twPrune > 10) {  // forget widgets not drawn for a while
