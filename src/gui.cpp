@@ -2842,8 +2842,8 @@ static void drawCenter() {
     button(RCenter, {cx - S(62), ty + S(2), cx - S(30), ty + S(34)}, L"", I::prev, 2, [] { seek(0); }, "home", TR(L"To start (Home)"));
     RECT pb{cx - S(20), ty, cx + S(20), ty + S(36)};
     size_t pid = hid("playbtn");
-    A.g.round(pb, (float)S(18), hovered(pid) ? 0xffffff : C::text);
-    A.g.text(pb, A.playing ? I::pause : I::play, A.fIcon, C::bg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    float pha = tween(pid, hovered(pid) ? 1.f : 0.f, RCenter);
+    A.g.text(pb, A.playing ? I::pause : I::play, A.fIconL, mixc(C::text, C::accentHi, pha), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     addHit(RCenter, pb, pid, [](const MouseEv& e) { if (e.type == EvUp) togglePlay(); }, nullptr, A.playing ? TR(L"Pause (Space)") : TR(L"Play (Space)"));
     button(RCenter, {cx + S(30), ty + S(2), cx + S(62), ty + S(34)}, L"", I::next, 2, [dur] { seek(dur); }, "end", TR(L"To end (End)"));
     std::string an = aspectName();
