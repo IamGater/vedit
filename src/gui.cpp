@@ -4290,8 +4290,15 @@ static void drawHome() {
     A.g.fill(full, C::bg);
     addHit(ROverlay, full, hid("homebg"), [](const MouseEv&) {});
     int x = S(28), y = S(18);
-    A.g.round({x, y, x + S(30), y + S(30)}, (float)S(8), C::accent);
-    A.g.text({x, y, x + S(30), y + S(30)}, I::play, A.fIcon, C::accentText, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    {   // the same logo as the application icon
+        static HICON logo = nullptr; static int logoPx = 0;
+        if (logoPx != S(30)) {
+            if (logo) DestroyIcon(logo);
+            logoPx = S(30);
+            logo = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101), IMAGE_ICON, logoPx, logoPx, 0);
+        }
+        if (logo) DrawIconEx(A.g.dc, x, y, logo, logoPx, logoPx, 0, nullptr, DI_NORMAL);
+    }
     A.g.text({x + S(40), y, x + S(300), y + S(30)}, L"VEdit", A.fTitle, C::text);
     languageButton(ROverlay, {A.W - S(28) - S(120), y, A.W - S(28), y + S(30)});
     int cw = std::min(A.W - S(80), S(1100));
