@@ -5235,6 +5235,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         case WM_CLOSE:
             if (A.exporting) { A.exCancel = true; }
+            {
+                WINDOWPLACEMENT wp{sizeof wp};
+                if (GetWindowPlacement(h, &wp)) {
+                    RECT& n = wp.rcNormalPosition;
+                    gWin[0] = n.left; gWin[1] = n.top; gWin[2] = n.right - n.left; gWin[3] = n.bottom - n.top;
+                    gWinMax = wp.showCmd == SW_SHOWMAXIMIZED || (wp.flags & WPF_RESTORETOMAXIMIZED);
+                    gWinSaved = true; savePrefs();
+                }
+            }
             DestroyWindow(h);
             return 0;
         case WM_DESTROY:
@@ -5255,15 +5264,6 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
     }
     return DefWindowProcW(h, m, w, l);
-            {
-                WINDOWPLACEMENT wp{sizeof wp};
-                if (GetWindowPlacement(h, &wp)) {
-                    RECT& n = wp.rcNormalPosition;
-                    gWin[0] = n.left; gWin[1] = n.top; gWin[2] = n.right - n.left; gWin[3] = n.bottom - n.top;
-                    gWinMax = wp.showCmd == SW_SHOWMAXIMIZED || (wp.flags & WPF_RESTORETOMAXIMIZED);
-                    gWinSaved = true; savePrefs();
-                }
-            }
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
@@ -5284,6 +5284,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
     int ww = (int)((wa.right - wa.left) * 0.86), wh = (int)((wa.bottom - wa.top) * 0.88);
     SetWindowPos(h, nullptr, wa.left + ((wa.right - wa.left) - ww) / 2, wa.top + ((wa.bottom - wa.top) - wh) / 2, ww, wh, SWP_NOZORDER);
+    bool startMax = false;
+    if (gWinSaved && gWin[2] >= 600 && gWin[3] >= 400) {
+        RECT sr{gWin[0], gWin[1], gWin[0] + gWin[2], gWin[1] + gWin[3]};
+        if (MonitorFromRect(&sr, MONITOR_DEFAULTTONULL))  // ignore if that monitor is gone
+            SetWindowPos(h, nullptr, sr.left, sr.top, gWin[2], gWin[3], SWP_NOZORDER);
+        startMax = gWinMax;
+    }
     int argc; LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argc > 1) {
         std::string p = narrow(argv[1]);
@@ -5305,13 +5312,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         if (d > 0) A.pxPerSec = std::clamp((b.right - b.left - S(60)) / d, 2.0, 400.0);
     }
     requestRender();
-    bool startMax = false;
-    if (gWinSaved && gWin[2] >= 600 && gWin[3] >= 400) {
-        RECT sr{gWin[0], gWin[1], gWin[0] + gWin[2], gWin[1] + gWin[3]};
-        if (MonitorFromRect(&sr, MONITOR_DEFAULTTONULL))  // ignore if that monitor is gone
-            SetWindowPos(h, nullptr, sr.left, sr.top, gWin[2], gWin[3], SWP_NOZORDER);
-        startMax = gWinMax;
-    }
     std::thread([] {  // detect GPU encoders for the export panel (cached after the first run)
         std::map<std::string, std::string> m;
         for (const char* c : {"h264", "hevc", "av1"}) m[c] = hwEncoder(c);
