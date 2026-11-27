@@ -1671,7 +1671,7 @@ static void startExport(const std::string& soloClip = "") {
 // ======================= layout =======================
 static void layout() {
     int w = A.W, h = A.H;
-    int topH = S(48);
+    int topH = S(40);
     int tlH = std::clamp((int)(h * 0.42), S(230), std::max(S(230), h - S(330)));
     int leftW = std::clamp((int)(w * 0.25), S(330), S(420)), rightW = std::clamp((int)(w * 0.2), S(290), S(350));
     A.rc[RTop] = {0, 0, w, topH};
@@ -1710,15 +1710,11 @@ static void drawTop() {
     RECT r = A.rc[RTop];
     A.g.fill(r, C::bg);
     int x = S(14), cy = (r.top + r.bottom) / 2;
-    A.g.round({x, cy - S(12), x + S(24), cy + S(12)}, (float)S(7), C::accent);
-    A.g.text({x, cy - S(12), x + S(24), cy + S(12)}, I::play, A.fIconS, C::accentText, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    A.g.text({x + S(32), r.top, x + S(110), r.bottom}, L"VEdit", A.fTitle, C::text);
-    x += S(100);
-    button(RTop, {x, cy - S(15), x + S(30), cy + S(15)}, L"", L"", 2, [] { goHome(); }, "home", TR(L"Home: all projects"));
-    x += S(34);
-    button(RTop, {x, cy - S(15), x + S(30), cy + S(15)}, L"", I::newdoc, 2, [] { stopPlayback(); newProject(); }, "new", TR(L"New project (Ctrl+N)"));
-    x += S(34);
-    button(RTop, {x, cy - S(15), x + S(30), cy + S(15)}, L"", I::open, 2, [] { openDialog(); }, "open", TR(L"Open project (Ctrl+O)"));
+    button(RTop, {x, cy - S(14), x + S(28), cy + S(14)}, L"", L"", 2, [] { goHome(); }, "home", TR(L"Home: all projects"));
+    x += S(32);
+    button(RTop, {x, cy - S(14), x + S(28), cy + S(14)}, L"", I::newdoc, 2, [] { stopPlayback(); newProject(); }, "new", TR(L"New project (Ctrl+N)"));
+    x += S(32);
+    button(RTop, {x, cy - S(14), x + S(28), cy + S(14)}, L"", I::open, 2, [] { openDialog(); }, "open", TR(L"Open project (Ctrl+O)"));
     // centred project name + save state
     std::wstring name = W(fileName(A.proj.path));
     size_t d = name.rfind(L'.'); if (d != std::wstring::npos) name = name.substr(0, d);
@@ -1727,10 +1723,10 @@ static void drawTop() {
     std::wstring sub = TR(L"Saved automatically");
     bool pxb; { std::lock_guard<std::mutex> lk(A.pxMx); pxb = A.pxBusy; if (pxb) sub = TR(L"Proxy for smooth preview: ") + W(A.pxName) + L"  " + std::to_wstring((int)(A.pxProg.load() * 100)) + L"%"; }
     if (!pxb && gBeatBusy) { pxb = true; sub = TR(L"Analyzing the music rhythm…  ") + std::to_wstring((int)(gBeatProg.load() * 100)) + L"%"; }
-    A.g.text({nr.left, cy + S(2), nr.right, r.bottom - S(4)}, sub, A.fSmall, pxb ? C::accentHi : C::text3, DT_CENTER | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+    A.g.text({nr.left, cy + S(2), nr.right, r.bottom - S(2)}, sub, A.fSmall, pxb ? C::accentHi : C::text3, DT_CENTER | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
     int rx = A.W - S(14);
-    RECT ex{rx - S(118), cy - S(16), rx, cy + S(16)};
-    languageButton(RTop, {ex.left - S(126), cy - S(15), ex.left - S(10), cy + S(15)});
+    RECT ex{rx - S(118), cy - S(14), rx, cy + S(14)};
+    languageButton(RTop, {ex.left - S(126), cy - S(14), ex.left - S(10), cy + S(14)});
     button(RTop, ex, TR(L"Export"), I::share, 1, [] { A.exportPanel = true; invalidate(0xFF); }, "export", TR(L"Save the finished video (Ctrl+E)"));
 }
 
