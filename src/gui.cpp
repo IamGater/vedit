@@ -470,8 +470,13 @@ static void updateTitle() {
     SetWindowTextW(A.hwnd, t.c_str());
 }
 // ---------- GUI preferences (%LOCALAPPDATA%\\VEdit\\gui.json) ----------
+static int gWin[4] = {0, 0, 0, 0}; static bool gWinMax = false, gWinSaved = false;  // restored window rect + maximized flag
 static void savePrefs() {
     Json j = Json::object();
+    if (gWinSaved) {
+        j["win_x"] = (double)gWin[0]; j["win_y"] = (double)gWin[1]; j["win_w"] = (double)gWin[2]; j["win_h"] = (double)gWin[3];
+        j["win_max"] = gWinMax ? 1.0 : 0.0;
+    }
     j["proxies"] = A.proxies ? 1.0 : 0.0;
     j["safe_zone"] = A.safeZone;
     j["export_gpu"] = A.exGpu ? 1.0 : 0.0;
@@ -488,6 +493,11 @@ static void loadPrefs() {
     A.exCodec = j.get("export_codec", "h264");
     setLang(j.get("lang", "en"));
     setProxiesEnabled(A.proxies);
+    if (j.get("win_w", 0.0) > 0) {
+        gWin[0] = (int)j.get("win_x", 0.0); gWin[1] = (int)j.get("win_y", 0.0);
+        gWin[2] = (int)j.get("win_w", 0.0); gWin[3] = (int)j.get("win_h", 0.0);
+        gWinMax = j.get("win_max", 0.0) != 0; gWinSaved = true;
+    }
 }
 
 // ---------- derived media: preview proxies (background, non-blocking) ----------
@@ -5225,6 +5235,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
     }
     return DefWindowProcW(h, m, w, l);
+            {
+                WINDOWPLACEMENT wp{sizeof wp};
+                if (GetWindowPlacement(h, &wp)) {
+                    RECT& n = wp.rcNormalPosition;
+                    gWin[0] = n.left; gWin[1] = n.top; gWin[2] = n.right - n.left; gWin[3] = n.bottom - n.top;
+                    gWinMax = wp.showCmd == SW_SHOWMAXIMIZED || (wp.flags & WPF_RESTORETOMAXIMIZED);
+                    gWinSaved = true; savePrefs();
+                }
+            }
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
@@ -5257,7 +5276,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     MC.start();
     // fit timeline on open
     (void)show;
-    ShowWindow(h, SW_SHOWNORMAL);
+    ShowWindow(h, startMax ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
     {
         RECT cr; GetClientRect(h, &cr); A.W = cr.right; A.H = cr.bottom; layout();
         RECT b = tlBody();
@@ -5265,6 +5284,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         if (d > 0) A.pxPerSec = std::clamp((b.right - b.left - S(60)) / d, 2.0, 400.0);
     }
     requestRender();
+    bool startMax = false;
+    if (gWinSaved && gWin[2] >= 600 && gWin[3] >= 400) {
+        RECT sr{gWin[0], gWin[1], gWin[0] + gWin[2], gWin[1] + gWin[3]};
+        if (MonitorFromRect(&sr, MONITOR_DEFAULTTONULL))  // ignore if that monitor is gone
+            SetWindowPos(h, nullptr, sr.left, sr.top, gWin[2], gWin[3], SWP_NOZORDER);
+        startMax = gWinMax;
+    }
     std::thread([] {  // detect GPU encoders for the export panel (cached after the first run)
         std::map<std::string, std::string> m;
         for (const char* c : {"h264", "hevc", "av1"}) m[c] = hwEncoder(c);
